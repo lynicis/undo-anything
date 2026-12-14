@@ -1,6 +1,6 @@
-# UndoAnything
+# UndoAnything (experimental)
 
-**We build feature by feature. Why can’t we undo feature by feature?**
+**We build feature by feature. Why can’t we undo/redo feature by feature?**
 
 Git records commits. But a feature can span several commits, share files with another feature, or still be uncommitted when you decide to drop it. If the feature lives neatly in one commit, use `git revert`. If its edits are interleaved with work you want to keep, a commit isn’t the right unit of undo.
 
