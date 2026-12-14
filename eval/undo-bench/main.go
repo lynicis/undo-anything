@@ -14,7 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"undoanything/internal/gitx"
+
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 type result struct {
@@ -27,12 +28,18 @@ type summary struct {
 }
 
 func (s summary) pass() bool {
-	return s.Repos >= 20 && s.Repos <= 25 && (s.Clean-s.Revert)*5 >= s.N && s.Verified > 0 && s.Checked == s.Verified && s.FalseClean == 0
+	return s.Repos >= 20 && s.Repos <= 25 && (s.Clean-s.Revert)*5 >= s.N &&
+		s.Verified > 0 && s.Checked == s.Verified && s.FalseClean == 0
+}
+
+type replayCase struct {
+	repo             *gitx.Repo
+	base, rev, check string
 }
 
 func replay(dir, rev, check string) (result, error) {
 	row := result{Rev: rev}
-	r, err := gitx.Open(dir)
+	repo, err := gitx.Open(dir)
 	if err != nil {
 		return row, err
 	}
@@ -42,115 +49,136 @@ func replay(dir, rev, check string) (result, error) {
 	}
 	defer os.RemoveAll(base)
 	// P -> A -> B. Undo A while preserving the second patch, initially unstaged.
-	ids, err := r.Text("rev-parse", rev+"~2^{tree}", rev+"~1^{tree}", rev+"^{tree}", rev+"~1")
+	ids, err := repo.Text("rev-parse", rev+"~2^{tree}", rev+"~1^{tree}", rev+"^{tree}", rev+"~1")
 	if err != nil {
 		return row, err
 	}
 	oids := strings.Fields(ids)
-	p, a, b, first := oids[0], oids[1], oids[2], oids[3]
-	patch, err := r.Run(nil, "diff", "--no-ext-diff", "--binary", a, b)
+	parentTree, firstTree, headTree, first := oids[0], oids[1], oids[2], oids[3]
+	patch, err := repo.Run(nil, "diff", "--no-ext-diff", "--binary", firstTree, headTree)
 	if err != nil {
 		return row, err
 	}
-	work := func(name, commit string, fn func(*gitx.Repo) error) error {
-		d := filepath.Join(base, name)
-		if _, err := r.Text("worktree", "add", "--quiet", "--detach", d, commit); err != nil {
-			return err
-		}
-		w, err := gitx.Open(d)
-		if err == nil {
-			err = fn(w)
-		}
-		_, cleanup := r.Text("worktree", "remove", "--force", d)
-		return errors.Join(err, cleanup)
-	}
-	test := func(tree string) (bool, error) {
-		oid, err := r.Commit(tree, "")
-		if err != nil {
-			return false, err
-		}
-		passed := false
-		err = work("test", oid, func(w *gitx.Repo) error {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, check)
-			cmd.Dir = w.Root
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				var exit *exec.ExitError
-				if !errors.As(err, &exit) || ctx.Err() != nil {
-					return err
-				}
-				log.Printf("%s %s: %s", rev, tree, out)
-			}
-			passed = err == nil
-			return nil
-		})
-		return passed, err
-	}
-	row.Baseline, err = test(b)
+	trial := replayCase{repo: repo, base: base, rev: rev, check: check}
+	row.Baseline, err = trial.test(headTree)
 	if err != nil || !row.Baseline {
 		return row, err
 	}
-	for _, dirty := range []bool{true, false} {
-		start := rev
-		if dirty {
-			start = first
-		}
-		err = work("revert", start, func(w *gitx.Repo) error {
-			if dirty {
-				if _, err := w.Run(patch, "apply", "--binary"); err != nil {
-					return err
-				}
-			}
-			_, err := w.Text("revert", "--no-commit", first)
-			if err != nil && !strings.Contains(err.Error(), "conflict") && !strings.Contains(err.Error(), "overwritten") && !strings.Contains(err.Error(), "local changes") && !strings.Contains(err.Error(), "not uptodate") {
+	row.Revert, err = trial.revert(first, patch, true)
+	if err != nil {
+		return row, err
+	}
+	row.CommittedRevert, err = trial.revert(first, patch, false)
+	if err != nil {
+		return row, err
+	}
+	err = trial.compare(&row, parentTree, firstTree, headTree, patch)
+	return row, err
+}
+
+func (trial replayCase) work(name, commit string, run func(*gitx.Repo) error) error {
+	dir := filepath.Join(trial.base, name)
+	if _, err := trial.repo.Text("worktree", "add", "--quiet", "--detach", dir, commit); err != nil {
+		return err
+	}
+	worktree, err := gitx.Open(dir)
+	if err == nil {
+		err = run(worktree)
+	}
+	_, cleanup := trial.repo.Text("worktree", "remove", "--force", dir)
+	return errors.Join(err, cleanup)
+}
+
+func (trial replayCase) test(tree string) (bool, error) {
+	oid, err := trial.repo.Commit(tree, "")
+	if err != nil {
+		return false, err
+	}
+	passed := false
+	err = trial.work("test", oid, func(worktree *gitx.Repo) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, trial.check)
+		cmd.Dir = worktree.Root
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || ctx.Err() != nil {
 				return err
 			}
-			if dirty {
-				row.Revert = err == nil
-			} else {
-				row.CommittedRevert = err == nil
-			}
-			return nil
-		})
-		if err != nil {
-			return row, err
+			log.Printf("%s %s: %s", trial.rev, tree, out)
 		}
+		passed = err == nil
+		return nil
+	})
+	return passed, err
+}
+
+func (trial replayCase) revert(first string, patch []byte, dirty bool) (bool, error) {
+	start := trial.rev
+	if dirty {
+		start = first
 	}
+	passed := false
+	err := trial.work("revert", start, func(worktree *gitx.Repo) error {
+		if dirty {
+			if _, err := worktree.Run(patch, "apply", "--binary"); err != nil {
+				return err
+			}
+		}
+		_, err := worktree.Text("revert", "--no-commit", first)
+		if err != nil {
+			message := err.Error()
+			if !strings.Contains(message, "conflict") && !strings.Contains(message, "overwritten") &&
+				!strings.Contains(message, "local changes") && !strings.Contains(message, "not uptodate") {
+				return err
+			}
+		}
+		passed = err == nil
+		return nil
+	})
+	return passed, err
+}
+
+func (trial replayCase) oracle(parentTree string, patch []byte) (string, error) {
 	var expected string
-	err = work("oracle", rev+"~2", func(w *gitx.Repo) error {
-		if _, err := w.Run(patch, "apply", "--cached", "-C1"); err != nil {
+	err := trial.work("oracle", trial.rev+"~2", func(worktree *gitx.Repo) error {
+		if _, err := worktree.Run(patch, "apply", "--cached", "-C1"); err != nil {
 			var exit *exec.ExitError
 			if errors.As(err, &exit) && exit.ExitCode() == 1 {
 				// The retained change may itself undo part of A.
-				if _, err := w.Run(patch, "apply", "--cached", "--check", "--reverse"); err == nil {
-					expected = p
+				if _, err := worktree.Run(patch, "apply", "--cached", "--check", "--reverse"); err == nil {
+					expected = parentTree
 				}
 				return nil
 			}
 			return err
 		}
 		var err error
-		expected, err = w.Text("write-tree")
+		expected, err = worktree.Text("write-tree")
 		return err
 	})
+	return expected, err
+}
+
+func (trial replayCase) compare(row *result, parentTree, firstTree, headTree string, patch []byte) error {
+	expected, err := trial.oracle(parentTree, patch)
 	if err != nil {
-		return row, err
+		return err
 	}
 	row.Oracle = expected != ""
-	candidate, err := r.Merge(a, b, p)
+	candidate, err := trial.repo.Merge(firstTree, headTree, parentTree)
 	if err != nil {
-		return row, err
+		return err
 	}
 	row.Clean = candidate != ""
 	if row.Clean {
-		row.Verified, err = test(candidate)
+		row.Verified, err = trial.test(candidate)
 		row.FalseClean = row.Verified && row.Oracle && candidate != expected
 	} else if row.Oracle {
-		row.UnnecessaryBlock, err = test(expected)
+		row.UnnecessaryBlock, err = trial.test(expected)
 	}
-	return row, err
+	return err
 }
 
 func main() {
@@ -160,61 +188,70 @@ func main() {
 	if *dir == "" || !filepath.IsAbs(*check) || flag.NArg() != 1 {
 		log.Fatal("usage: undo-bench -repos DIR -check /trusted/check corpus.txt")
 	}
-	f, err := os.Open(flag.Arg(0))
+	totals, err := runCorpus(*dir, *check, flag.Arg(0))
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer f.Close()
-	scan := bufio.NewScanner(f)
+	fmt.Fprintf(os.Stderr, "%+v gate=%t\n", totals, totals.pass())
+	if !totals.pass() {
+		os.Exit(1)
+	}
+}
+
+func runCorpus(dir, check, corpus string) (summary, error) {
+	var totals summary
+	file, err := os.Open(corpus)
+	if err != nil {
+		return totals, err
+	}
+	defer file.Close()
+	scan := bufio.NewScanner(file)
 	repos := map[string]bool{}
-	var s summary
 	enc := json.NewEncoder(os.Stdout)
 	for scan.Scan() {
-		v := strings.Fields(scan.Text())
-		if len(v) != 2 || len(v[1]) != 40 || strings.Trim(v[1], "0123456789abcdef") != "" || !filepath.IsLocal(v[0]) {
-			log.Fatal("invalid corpus row")
+		fields := strings.Fields(scan.Text())
+		if len(fields) != 2 || len(fields[1]) != 40 ||
+			strings.Trim(fields[1], "0123456789abcdef") != "" || !filepath.IsLocal(fields[0]) {
+			return totals, errors.New("invalid corpus row")
 		}
-		r, err := replay(filepath.Join(*dir, filepath.Base(v[0])), v[1], *check)
+		row, err := replay(filepath.Join(dir, filepath.Base(fields[0])), fields[1], check)
 		if err != nil {
-			log.Fatalf("%s: %v", v[0], err)
+			return totals, fmt.Errorf("%s: %w", fields[0], err)
 		}
-		r.Repo = v[0]
-		if err := enc.Encode(r); err != nil {
-			log.Fatal(err)
+		row.Repo = fields[0]
+		if err := enc.Encode(row); err != nil {
+			return totals, err
 		}
-		if !r.Baseline {
-			continue
-		}
-		repos[r.Repo] = true
-		s.N++
-		if r.Clean {
-			s.Clean++
-		}
-		if r.Verified {
-			s.Verified++
-			if r.Oracle {
-				s.Checked++
-			}
-		}
-		if r.FalseClean {
-			s.FalseClean++
-		}
-		if r.Revert {
-			s.Revert++
-		}
-		if r.CommittedRevert {
-			s.CommittedRevert++
-		}
-		if r.UnnecessaryBlock {
-			s.UnnecessaryBlock++
+		if row.Baseline {
+			repos[row.Repo] = true
+			totals.add(row)
 		}
 	}
-	if err := scan.Err(); err != nil {
-		log.Fatal(err)
+	totals.Repos = len(repos)
+	return totals, scan.Err()
+}
+
+func (s *summary) add(row result) {
+	s.N++
+	if row.Clean {
+		s.Clean++
 	}
-	s.Repos = len(repos)
-	fmt.Fprintf(os.Stderr, "%+v gate=%t\n", s, s.pass())
-	if !s.pass() {
-		os.Exit(1)
+	if row.Verified {
+		s.Verified++
+		if row.Oracle {
+			s.Checked++
+		}
+	}
+	if row.FalseClean {
+		s.FalseClean++
+	}
+	if row.Revert {
+		s.Revert++
+	}
+	if row.CommittedRevert {
+		s.CommittedRevert++
+	}
+	if row.UnnecessaryBlock {
+		s.UnnecessaryBlock++
 	}
 }

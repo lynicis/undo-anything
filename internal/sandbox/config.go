@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 type Config struct {
@@ -20,51 +20,62 @@ type Config struct {
 }
 
 func Load(r *gitx.Repo) (Config, error) {
-	c := Config{MaxBytes: 5 << 20, Timeout: 120, Context: 3, RetentionDays: 30}
+	cfg := Config{MaxBytes: 5 << 20, Timeout: 120, Context: 3, RetentionDays: 30}
 	const path = ".undoanything/config.toml"
 	root, err := os.OpenRoot(r.Root)
 	if err != nil {
-		return c, err
+		return cfg, err
 	}
 	defer root.Close()
-	fi, err := gitx.FileInfo(root, path)
+	info, err := gitx.FileInfo(root, path)
 	if os.IsNotExist(err) {
-		return c, nil
+		return cfg, nil
 	}
 	if err != nil {
-		return c, err
+		return cfg, err
 	}
-	if fi.Size() > 1<<20 {
-		return c, errors.New("oversized configuration")
+	if info.Size() > 1<<20 {
+		return cfg, errors.New("oversized configuration")
 	}
 	data, err := root.ReadFile(path)
 	if err != nil {
-		return c, err
+		return cfg, err
 	}
-	meta, err := toml.Decode(string(data), &c)
+	meta, err := toml.Decode(string(data), &cfg)
 	if err != nil {
-		return c, err
+		return cfg, err
 	}
 	if unknown := meta.Undecoded(); len(unknown) > 0 {
-		return c, fmt.Errorf("unknown configuration key %s", unknown[0])
+		return cfg, fmt.Errorf("unknown configuration key %s", unknown[0])
 	}
-	if c.MaxBytes < 1 || c.Timeout < 1 || c.Timeout > 86400 || c.Context < 0 || c.Context > 1000000 || c.RetentionDays < 1 || c.RetentionDays > 36500 {
-		return c, errors.New("invalid size, timeout, context or retention setting")
+	return cfg, cfg.validate()
+}
+
+func (cfg Config) validate() error {
+	if !cfg.validLimits() {
+		return errors.New("invalid size, timeout, context or retention setting")
 	}
-	for _, name := range c.Analyzers {
-		if name != "go" && name != "python" && name != "typescript" {
-			return c, fmt.Errorf("unknown analyzer %q", name)
+	for _, name := range cfg.Analyzers {
+		switch name {
+		case "go", "python", "typescript":
+		default:
+			return fmt.Errorf("unknown analyzer %q", name)
 		}
 	}
-	for _, argv := range c.Verify {
+	for _, argv := range cfg.Verify {
 		if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
-			return c, errors.New("verification commands must be nonempty argv arrays")
+			return errors.New("verification commands must be nonempty argv arrays")
 		}
 		for _, arg := range argv {
 			if strings.IndexByte(arg, 0) != -1 {
-				return c, errors.New("NUL in command")
+				return errors.New("NUL in command")
 			}
 		}
 	}
-	return c, nil
+	return nil
+}
+
+func (cfg Config) validLimits() bool {
+	return cfg.MaxBytes >= 1 && cfg.Timeout >= 1 && cfg.Timeout <= 86400 &&
+		cfg.Context >= 0 && cfg.Context <= 1000000 && cfg.RetentionDays >= 1 && cfg.RetentionDays <= 36500
 }

@@ -9,8 +9,8 @@ import (
 	"syscall"
 	"testing"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 const limit = 5 << 20

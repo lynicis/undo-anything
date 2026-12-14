@@ -8,12 +8,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 func validName(name string) bool {
-	return len(name) > 0 && len(name) <= 200 && utf8.ValidString(name) && name != domain.Unowned && !strings.HasPrefix(name, "-") && strings.TrimSpace(name) == name && strings.IndexFunc(name, unicode.IsControl) < 0
+	return len(name) > 0 && len(name) <= 200 && utf8.ValidString(name) && name != domain.Unowned &&
+		!strings.HasPrefix(name, "-") && strings.TrimSpace(name) == name && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 func (a *app) operation(kind, name, pre, post string) domain.Operation {
 	op := domain.Operation{Kind: kind, Feature: name, Before: pre, After: post, Tier: a.out.Tier}
@@ -34,8 +35,8 @@ func (a *app) record(kind, name, post string) error {
 	return a.db.Record(&a.state, op)
 }
 func (a *app) appendSegment(name string) error {
-	s := &a.state
-	changes, err := a.r.Diff(s.Last, a.tree)
+	state := &a.state
+	changes, err := a.r.Diff(state.Last, a.tree)
 	if err != nil {
 		return err
 	}
@@ -44,58 +45,73 @@ func (a *app) appendSegment(name string) error {
 		return err
 	}
 	for i, c := range changes {
-		changes[i].Excluded = c.Old.OID == "" && gitx.Excluded(s.Excluded, c.Path) || c.New.OID == "" && gitx.Excluded(excluded, c.Path)
+		changes[i].Excluded = c.Old.OID == "" && gitx.Excluded(state.Excluded, c.Path) ||
+			c.New.OID == "" && gitx.Excluded(excluded, c.Path)
 	}
-	s.Excluded = excluded
+	state.Excluded = excluded
 	if len(changes) == 0 && name == domain.Unowned {
 		return nil
 	}
-	seg := domain.Segment{Feature: name, Seq: len(s.Segments) + 1, Pre: s.Last, Post: a.tree, HeadStart: s.Head, HeadEnd: a.head, Tainted: s.Head != a.head || s.HeadLog != a.headLog, Changes: changes}
-	s.Segments = append(s.Segments, seg)
+	seg := domain.Segment{
+		Feature: name, Seq: len(state.Segments) + 1, Pre: state.Last, Post: a.tree,
+		HeadStart: state.Head, HeadEnd: a.head, Tainted: state.Head != a.head || state.HeadLog != a.headLog,
+		Changes: changes,
+	}
+	state.Segments = append(state.Segments, seg)
 	if name != domain.Unowned {
-		f := s.Features[name]
-		f.State = domain.Closed
-		for _, prior := range s.Of(name) {
-			if prior.Tainted {
-				f.State = domain.Tainted
-				break
-			}
+		a.closeFeature(name)
+	}
+	return nil
+}
+func (a *app) closeFeature(name string) {
+	feature := a.state.Features[name]
+	feature.State = domain.Closed
+	for _, prior := range a.state.Of(name) {
+		if prior.Tainted {
+			feature.State = domain.Tainted
+			break
 		}
-		s.Features[name] = f
+	}
+	a.state.Features[name] = feature
+}
+func (a *app) validateBoundary(cmd, name string) error {
+	active := a.state.Active
+	if cmd == cmdBegin && active != "" {
+		return fmt.Errorf("%q already open; use switch", active)
+	}
+	if cmd != cmdBegin && active == "" {
+		return errors.New("no open feature")
+	}
+	if cmd != cmdEnd && (!validName(name) || a.state.Features[name].Removed() || name == active) {
+		return fmt.Errorf("invalid, active or undone feature %q", name)
 	}
 	return nil
 }
 func (a *app) boundary(cmd, name string) error {
-	s := &a.state
-	if cmd == "begin" && s.Active != "" {
-		return fmt.Errorf("%q already open; use switch", s.Active)
+	if err := a.validateBoundary(cmd, name); err != nil {
+		return err
 	}
-	if cmd != "begin" && s.Active == "" {
-		return errors.New("no open feature")
-	}
-	if cmd != "end" && (!validName(name) || s.Features[name].Removed() || name == s.Active) {
-		return fmt.Errorf("invalid, active or undone feature %q", name)
-	}
-	previous := s.Active
+	state := &a.state
+	previous := state.Active
 	if previous == "" {
 		previous = domain.Unowned
 	}
 	if err := a.appendSegment(previous); err != nil {
 		return err
 	}
-	s.Active = name
+	state.Active = name
 	if name != "" {
-		f := s.Features[name]
-		f.Name = name
-		f.State = domain.Open
+		feature := state.Features[name]
+		feature.Name = name
+		feature.State = domain.Open
 		if a.o.label != "" {
-			f.Label = a.o.label
+			feature.Label = a.o.label
 		}
-		s.Features[name] = f
+		state.Features[name] = feature
 	} else {
 		name = previous
 	}
-	a.out.Active = s.Active
+	a.out.Active = state.Active
 	return a.record(cmd, name, a.tree)
 }
 func (a *app) depend(name string) error {
@@ -108,45 +124,49 @@ func (a *app) depend(name string) error {
 		return nil
 	}
 	a.state.Edges = append(a.state.Edges, e)
-	return a.db.Record(&a.state, a.operation("depend", name, a.state.Last, a.state.Last))
+	return a.db.Record(&a.state, a.operation(cmdDepend, name, a.state.Last, a.state.Last))
 }
 func (a *app) inspect(cmd, name string) error {
-	v := a.out
+	result := a.out
 	switch cmd {
-	case "history":
+	case cmdHistory:
 		var err error
-		v.History, err = a.db.History()
+		result.History, err = a.db.History()
 		return err
-	case "list":
+	case cmdList:
 		for _, f := range a.state.Features {
-			v.Features = append(v.Features, f)
+			result.Features = append(result.Features, f)
 		}
-		slices.SortFunc(v.Features, func(a, b domain.Feature) int { return strings.Compare(a.Name, b.Name) })
-	case "show", "diff":
+		slices.SortFunc(result.Features, func(a, b domain.Feature) int { return strings.Compare(a.Name, b.Name) })
+	case cmdShow, cmdDiff:
 		if name != domain.Unowned {
 			f, ok := a.state.Features[name]
 			if !ok {
 				return fmt.Errorf("unknown feature %q", name)
 			}
-			v.Feature = &f
+			result.Feature = &f
 		}
-		v.Segments = a.state.Of(name)
+		result.Segments = a.state.Of(name)
 		for _, e := range a.state.Edges {
 			if e.From == name || e.To == name {
-				v.Edges = append(v.Edges, e)
+				result.Edges = append(result.Edges, e)
 			}
 		}
-		if cmd == "diff" {
-			var buf strings.Builder
-			for _, seg := range v.Segments {
-				out, err := a.r.Run(nil, "diff", "--no-ext-diff", "--no-textconv", "--no-color", seg.Pre, seg.Post, "--")
-				if err != nil {
-					return err
-				}
-				buf.Write(out)
-			}
-			v.Diff = buf.String()
+		if cmd == cmdDiff {
+			return a.inspectDiff()
 		}
 	}
+	return nil
+}
+func (a *app) inspectDiff() error {
+	var buf strings.Builder
+	for _, seg := range a.out.Segments {
+		out, err := a.r.Run(nil, "diff", "--no-ext-diff", "--no-textconv", "--no-color", seg.Pre, seg.Post, "--")
+		if err != nil {
+			return err
+		}
+		buf.Write(out)
+	}
+	a.out.Diff = buf.String()
 	return nil
 }

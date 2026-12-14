@@ -1,12 +1,12 @@
 package gitx
 
 import (
+	"github.com/lynicis/undoanything/internal/domain"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"undoanything/internal/domain"
 )
 
 func repo(t *testing.T) *Repo {

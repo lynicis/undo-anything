@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 var ErrInterrupted = errors.New("execution interrupted after journal preparation")
@@ -24,13 +24,13 @@ type Writer struct {
 
 // Register before publishing: even a crash before the journal or operation
 // record must leave a way for retention GC to find the pin.
-func (w Writer) Pin(kind, id, tree string) error {
+func (w Writer) Pin(kind, pinID, tree string) error {
 	if w.RegisterPin != nil {
-		if err := w.RegisterPin(kind, id, tree); err != nil {
+		if err := w.RegisterPin(kind, pinID, tree); err != nil {
 			return err
 		}
 	}
-	return w.Repo.Pin(kind, id, tree)
+	return w.Repo.Pin(kind, pinID, tree)
 }
 
 func (w Writer) event(point string) {
@@ -48,28 +48,28 @@ type Journal struct {
 
 func (w Writer) path() string { return filepath.Join(w.Repo.Data, "journal.json") }
 func (w Writer) Pending() (*Journal, error) {
-	fi, err := os.Lstat(w.path())
+	info, err := os.Lstat(w.path())
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return nil, errors.New("invalid journal path")
 	}
 	data, err := os.ReadFile(w.path())
 	if err != nil {
 		return nil, err
 	}
-	var j Journal
-	if err := json.Unmarshal(data, &j); err != nil {
+	var journal Journal
+	if err := json.Unmarshal(data, &journal); err != nil {
 		return nil, err
 	}
-	if j.Operation.ID == "" || j.Operation.Before == "" || j.Operation.After == "" {
+	if journal.Operation.ID == "" || journal.Operation.Before == "" || journal.Operation.After == "" {
 		return nil, errors.New("invalid journal")
 	}
-	return &j, nil
+	return &journal, nil
 }
 func syncDir(dir string) error {
 	f, err := os.Open(dir)
@@ -79,23 +79,23 @@ func syncDir(dir string) error {
 	defer f.Close()
 	return f.Sync()
 }
-func (w Writer) save(j *Journal, phase string) error {
-	j.Phase = phase
-	f, err := os.CreateTemp(w.Repo.Data, "journal-*")
+func (w Writer) save(journal *Journal, phase string) error {
+	journal.Phase = phase
+	file, err := os.CreateTemp(w.Repo.Data, "journal-*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	if err = json.NewEncoder(f).Encode(j); err == nil {
-		err = f.Sync()
+	defer os.Remove(file.Name())
+	if err = json.NewEncoder(file).Encode(journal); err == nil {
+		err = file.Sync()
 	}
-	if closeErr := f.Close(); err == nil {
+	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), w.path()); err != nil {
+	if err := os.Rename(file.Name(), w.path()); err != nil {
 		return err
 	}
 	if err := syncDir(w.Repo.Data); err != nil {
@@ -135,7 +135,9 @@ func (w Writer) verify(expected string) error {
 	}
 	return nil
 }
-func (w Writer) finish(j *Journal, op domain.Operation, changes []domain.Change, record func(domain.Operation) error) (err error) {
+func (w Writer) finish(
+	journal *Journal, operation domain.Operation, changes []domain.Change, record func(domain.Operation) error,
+) (err error) {
 	defer func() {
 		if err != nil {
 			err = errors.Join(ErrInterrupted, err)
@@ -146,53 +148,53 @@ func (w Writer) finish(j *Journal, op domain.Operation, changes []domain.Change,
 			return err
 		}
 	}
-	if err := w.verify(op.After); err != nil {
+	if err := w.verify(operation.After); err != nil {
 		return err
 	}
 	w.event("verified")
-	if err := w.save(j, "committed"); err != nil {
+	if err := w.save(journal, "committed"); err != nil {
 		return err
 	}
-	if err := record(op); err != nil {
+	if err := record(operation); err != nil {
 		return err
 	}
 	w.event("metadata")
 	return w.clear()
 }
-func (w Writer) Apply(op domain.Operation, record func(domain.Operation) error) error {
+func (w Writer) Apply(operation domain.Operation, record func(domain.Operation) error) error {
 	if j, err := w.Pending(); err != nil {
 		return err
 	} else if j != nil {
 		return errors.New("pending recovery")
 	}
-	changes, err := w.Repo.Diff(op.Before, op.After)
+	changes, err := w.Repo.Diff(operation.Before, operation.After)
 	if err != nil {
 		return err
 	}
 	if err = w.Check(changes); err != nil {
 		return err
 	}
-	if err = w.verify(op.Before); err != nil {
+	if err = w.verify(operation.Before); err != nil {
 		return err
 	}
-	if err = w.Pin("recovery", op.ID, op.Before); err != nil {
+	if err = w.Pin("recovery", operation.ID, operation.Before); err != nil {
 		return err
 	}
-	if err = w.Pin("snap", op.After, op.After); err != nil {
+	if err = w.Pin("snap", operation.After, operation.After); err != nil {
 		return err
 	}
 	w.event("pinned")
-	j := &Journal{Operation: op, Changes: changes}
+	j := &Journal{Operation: operation, Changes: changes}
 	if err = w.save(j, "prepared"); err != nil {
 		return err
 	}
-	return w.finish(j, op, changes, record)
+	return w.finish(j, operation, changes, record)
 }
 
 // Restore checks the entire observed tree before writing: only the two known
 // images of each journaled path are admissible, even after a second crash.
-func (w Writer) Restore(op domain.Operation, record func(domain.Operation) error) error {
-	j, err := w.Pending()
+func (w Writer) Restore(checkpoint domain.Operation, record func(domain.Operation) error) error {
+	journal, err := w.Pending()
 	if err != nil {
 		return err
 	}
@@ -200,53 +202,73 @@ func (w Writer) Restore(op domain.Operation, record func(domain.Operation) error
 	if err != nil {
 		return err
 	}
-	if j == nil {
-		if op.Kind != "undo" && op.Kind != "redo" {
-			return errors.New("no restorable checkpoint")
-		}
-		if current != op.After {
-			return ErrChanged
-		}
-		changes, err := w.Repo.Diff(op.Before, op.After)
+	if journal == nil {
+		journal, err = w.completedCheckpoint(checkpoint, current)
 		if err != nil {
 			return err
 		}
-		j = &Journal{Operation: op, Changes: changes}
-	} else {
-		op = j.Operation
 	}
-	pin, err := w.Repo.Text("rev-parse", "--verify", "refs/undoanything/recovery/"+op.ID)
-	if err != nil || pin != op.Before {
-		return errors.New("missing or invalid recovery checkpoint")
-	}
-	known, err := w.Repo.Diff(op.Before, op.After)
+	operation := journal.Operation
+	reverse, err := w.recoveryChanges(operation, current)
 	if err != nil {
 		return err
 	}
-	reverse, err := w.Repo.Diff(current, op.Before)
-	if err != nil {
-		return err
-	}
-	for _, change := range reverse {
-		if !slices.ContainsFunc(known, func(c domain.Change) bool { return c.Path == change.Path && c.Old == change.New && c.New == change.Old }) {
-			return fmt.Errorf("%w: %s", ErrChanged, change.Path)
+	if journal.Restore == nil {
+		restore := domain.Operation{
+			Kind:   "recover",
+			Before: current,
+			After:  operation.Before,
+			Parent: operation.ID,
+			Tier:   domain.Unverified,
+			ID:     domain.Digest([]string{"recover", operation.ID, current})[:24],
 		}
-	}
-	if err := w.Check(reverse); err != nil {
-		return err
-	}
-	if j.Restore == nil {
-		restore := domain.Operation{Kind: "recover", Before: current, After: op.Before, Parent: op.ID, Tier: domain.Unverified, ID: domain.Digest([]string{"recover", op.ID, current})[:24]}
 		if err := w.Pin("recovery", restore.ID, current); err != nil {
 			return err
 		}
-		j.Restore = &restore
+		journal.Restore = &restore
 	}
-	if j.Restore.After != op.Before || j.Restore.Parent != op.ID {
+	if journal.Restore.After != operation.Before || journal.Restore.Parent != operation.ID {
 		return errors.New("invalid restore target")
 	}
-	if err := w.save(j, "restoring"); err != nil {
+	if err := w.save(journal, "restoring"); err != nil {
 		return err
 	}
-	return w.finish(j, *j.Restore, reverse, record)
+	return w.finish(journal, *journal.Restore, reverse, record)
+}
+
+func (w Writer) completedCheckpoint(operation domain.Operation, current string) (*Journal, error) {
+	if operation.Kind != "undo" && operation.Kind != "redo" {
+		return nil, errors.New("no restorable checkpoint")
+	}
+	if current != operation.After {
+		return nil, ErrChanged
+	}
+	changes, err := w.Repo.Diff(operation.Before, operation.After)
+	if err != nil {
+		return nil, err
+	}
+	return &Journal{Operation: operation, Changes: changes}, nil
+}
+
+func (w Writer) recoveryChanges(operation domain.Operation, current string) ([]domain.Change, error) {
+	pin, err := w.Repo.Text("rev-parse", "--verify", "refs/undoanything/recovery/"+operation.ID)
+	if err != nil || pin != operation.Before {
+		return nil, errors.New("missing or invalid recovery checkpoint")
+	}
+	known, err := w.Repo.Diff(operation.Before, operation.After)
+	if err != nil {
+		return nil, err
+	}
+	reverse, err := w.Repo.Diff(current, operation.Before)
+	if err != nil {
+		return nil, err
+	}
+	for _, change := range reverse {
+		if !slices.ContainsFunc(known, func(candidate domain.Change) bool {
+			return candidate.Path == change.Path && candidate.Old == change.New && candidate.New == change.Old
+		}) {
+			return nil, fmt.Errorf("%w: %s", ErrChanged, change.Path)
+		}
+	}
+	return reverse, w.Check(reverse)
 }

@@ -5,19 +5,18 @@ import (
 	"slices"
 	"time"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/engine"
-	"undoanything/internal/lang"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/engine"
+	"github.com/lynicis/undoanything/internal/lang"
 )
 
 func (a *app) evidence() (domain.State, []string, error) {
-	s := a.state
-	s.Edges = slices.Clone(s.Edges)
-	var warnings []string
+	state := a.state
+	state.Edges = slices.Clone(state.Edges)
 	paths := map[string]bool{}
 	// Bridge gaps between surviving segments with the actual tree transitions.
 	// They move line coordinates but never acquire ownership or get undone.
-	s.Segments = nil
+	state.Segments = nil
 	var previous string
 	bridge := func(next string) error {
 		if previous == "" || previous == next {
@@ -27,35 +26,42 @@ func (a *app) evidence() (domain.State, []string, error) {
 		if err != nil {
 			return err
 		}
-		s.Segments = append(s.Segments, domain.Segment{Pre: previous, Post: next, Changes: changes})
+		state.Segments = append(state.Segments, domain.Segment{Pre: previous, Post: next, Changes: changes})
 		return nil
 	}
 	for _, seg := range a.state.Segments {
-		if s.Features[seg.Feature].Removed() {
+		if state.Features[seg.Feature].Removed() {
 			continue
 		}
 		if err := bridge(seg.Pre); err != nil {
-			return s, nil, err
+			return state, nil, err
 		}
-		s.Segments = append(s.Segments, seg)
+		state.Segments = append(state.Segments, seg)
 		previous = seg.Post
 		for _, c := range seg.Changes {
 			paths[c.Path] = c.New.OID != ""
 			if c.Risk != "" {
-				s.Edges = append(s.Edges, domain.Edge{From: "runtime", To: seg.Feature, Evidence: domain.RuntimeRisk, Path: c.Path, Detail: c.Risk})
+				state.Edges = append(state.Edges, domain.Edge{
+					From: "runtime", To: seg.Feature, Evidence: domain.RuntimeRisk, Path: c.Path, Detail: c.Risk,
+				})
 			}
 		}
 	}
 	if err := bridge(a.tree); err != nil {
-		return s, nil, err
+		return state, nil, err
 	}
+	warnings, err := a.collectReferences(&state, paths)
+	return state, warnings, err
+}
+
+func (a *app) collectReferences(state *domain.State, paths map[string]bool) ([]string, error) {
 	if len(a.cfg.Analyzers) == 0 {
-		return s, nil, nil
+		return nil, nil
 	}
 	if !a.trusted {
-		return s, []string{"Language analysis skipped: configuration not trusted."}, nil
+		return []string{"Language analysis skipped: configuration not trusted."}, nil
 	}
-	var names []string
+	var names, warnings []string
 	for p, present := range paths {
 		if present {
 			names = append(names, p)
@@ -70,22 +76,22 @@ func (a *app) evidence() (domain.State, []string, error) {
 			if err != nil {
 				warnings = append(warnings, name+": incomplete static analysis; missing references are possible.")
 			}
-			s.References = append(s.References, refs...)
+			state.References = append(state.References, refs...)
 		}
 		return nil
 	})
-	return s, warnings, err
+	return warnings, err
 }
 
 func (a *app) refreshStale() error {
 	checked := map[string]bool{}
-	for name, f := range a.state.Features {
-		if !f.Removed() {
+	for name, feature := range a.state.Features {
+		if !feature.Removed() {
 			continue
 		}
-		stale, ok := checked[f.UndoID]
+		stale, ok := checked[feature.UndoID]
 		if !ok {
-			op, err := a.db.Operation(f.UndoID)
+			op, err := a.db.Operation(feature.UndoID)
 			if err != nil {
 				return err
 			}
@@ -93,13 +99,13 @@ func (a *app) refreshStale() error {
 			if err != nil {
 				return err
 			}
-			checked[f.UndoID] = stale
+			checked[feature.UndoID] = stale
 		}
-		f.State = domain.Undone
+		feature.State = domain.Undone
 		if stale {
-			f.State = domain.Stale
+			feature.State = domain.Stale
 		}
-		a.state.Features[name] = f
+		a.state.Features[name] = feature
 	}
 	return nil
 }

@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/domain"
 )
 
 var ErrType = errors.New("unsupported file type or symlink")
@@ -29,7 +29,9 @@ func ValidPath(p string) bool {
 }
 
 func (r *Repo) Preflight() error {
-	for _, name := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "index.lock"} {
+	for _, name := range []string{
+		"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "index.lock",
+	} {
 		_, err := os.Lstat(filepath.Join(r.GitDir, name))
 		if err == nil {
 			return fmt.Errorf("active Git state: %s", name)
@@ -38,7 +40,9 @@ func (r *Repo) Preflight() error {
 			return err
 		}
 	}
-	cfg, err := r.Text("config", "--get-regexp", `^(core\.sparsecheckout|merge\..*\.driver|merge\.default|extensions\.partialclone|remote\..*\.promisor)$`)
+	const unsupportedConfig = `^(core\.sparsecheckout|merge\..*\.driver|merge\.default|` +
+		`extensions\.partialclone|remote\..*\.promisor)$`
+	cfg, err := r.Text("config", "--get-regexp", unsupportedConfig)
 	if err != nil && !exited(err, 1) {
 		return err
 	}
@@ -47,6 +51,10 @@ func (r *Repo) Preflight() error {
 			return fmt.Errorf("unsupported Git configuration: %s", strings.SplitN(s, " ", 2)[0])
 		}
 	}
+	return r.checkIndex()
+}
+
+func (r *Repo) checkIndex() error {
 	stages, err := r.Run(nil, "ls-files", "--stage", "-z")
 	if err != nil {
 		return err
@@ -64,22 +72,22 @@ func (r *Repo) Preflight() error {
 }
 
 func (r *Repo) Head() (string, int64, error) {
-	h, err := r.Text("rev-parse", "--verify", "--quiet", "HEAD")
+	oid, err := r.Text("rev-parse", "--verify", "--quiet", "HEAD")
 	if exited(err, 1) {
-		h, err = "", nil
+		oid, err = "", nil
 	}
 	if err != nil {
 		return "", 0, err
 	}
 	// Detect a checkout away and back when Git maintains a file-based HEAD reflog.
-	fi, err := os.Lstat(filepath.Join(r.GitDir, "logs", "HEAD"))
+	info, err := os.Lstat(filepath.Join(r.GitDir, "logs", "HEAD"))
 	if os.IsNotExist(err) {
-		return h, 0, nil
+		return oid, 0, nil
 	}
 	if err != nil {
 		return "", 0, err
 	}
-	return h, fi.Size(), nil
+	return oid, info.Size(), nil
 }
 func (r *Repo) Staged() ([]string, error) {
 	out, err := r.Run(nil, "diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--")
@@ -93,24 +101,24 @@ func nul(data []byte) []string {
 }
 
 // FileInfo rejects symlinks in every component, not only the final name.
-func FileInfo(root *os.Root, p string) (os.FileInfo, error) {
-	if !ValidPath(p) {
-		return nil, fmt.Errorf("invalid path %q", p)
+func FileInfo(root *os.Root, path string) (os.FileInfo, error) {
+	if !ValidPath(path) {
+		return nil, fmt.Errorf("invalid path %q", path)
 	}
-	for i := range p {
-		if p[i] == '/' {
-			fi, err := root.Lstat(p[:i])
+	for offset := range path {
+		if path[offset] == '/' {
+			fi, err := root.Lstat(path[:offset])
 			if err != nil {
 				return nil, err
 			}
 			if !fi.IsDir() {
-				return nil, fmt.Errorf("%w: %q", ErrType, p[:i])
+				return nil, fmt.Errorf("%w: %q", ErrType, path[:offset])
 			}
 		}
 	}
-	fi, err := root.Lstat(p)
+	fi, err := root.Lstat(path)
 	if err == nil && !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrType, p)
+		return nil, fmt.Errorf("%w: %q", ErrType, path)
 	}
 	return fi, err
 }
@@ -146,16 +154,21 @@ func (r *Repo) Capture(limit int64) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	paths := nul(out)
+	return r.capturePaths(root, nul(out), exclude, limit)
+}
+
+func (r *Repo) capturePaths(
+	root *os.Root, paths []string, exclude map[string]bool, limit int64,
+) (string, []string, error) {
 	slices.Sort(paths)
 	entries := map[string]domain.Entry{}
 	var skipped, files []string
 	var infos []os.FileInfo
-	for _, p := range slices.Compact(paths) {
-		if exclude[p] {
+	for _, path := range slices.Compact(paths) {
+		if exclude[path] {
 			continue
 		}
-		info, err := FileInfo(root, p)
+		info, err := FileInfo(root, path)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -163,23 +176,23 @@ func (r *Repo) Capture(limit int64) (string, []string, error) {
 			return "", nil, err
 		}
 		if info.Size() > limit {
-			skipped = append(skipped, p)
+			skipped = append(skipped, path)
 			continue
 		}
-		files = append(files, p)
+		files = append(files, path)
 		infos = append(infos, info)
-		entries[p] = domain.Entry{Mode: Mode(info)}
+		entries[path] = domain.Entry{Mode: Mode(info)}
 	}
 	if err := r.checkAttributes(files); err != nil {
 		return "", nil, err
 	}
 	for len(files) > 0 {
-		n := min(192, len(files))
-		oids, err := r.hashBatch(root, files[:n], infos[:n])
+		batchSize := min(192, len(files))
+		oids, err := r.hashBatch(root, files[:batchSize], infos[:batchSize])
 		if err != nil {
 			return "", nil, err
 		}
-		if len(oids) != n {
+		if len(oids) != batchSize {
 			return "", nil, errors.New("Git hash count mismatch")
 		}
 		for i, oid := range oids {
@@ -188,8 +201,8 @@ func (r *Repo) Capture(limit int64) (string, []string, error) {
 			e.OID = oid
 			entries[p] = e
 		}
-		files = files[n:]
-		infos = infos[n:]
+		files = files[batchSize:]
+		infos = infos[batchSize:]
 	}
 	tree, err := r.Tree("", entries)
 	return tree, skipped, err
@@ -204,8 +217,8 @@ func (r *Repo) hashBatch(root *os.Root, paths []string, infos []os.FileInfo) ([]
 			f.Close()
 		}
 	}()
-	for i, p := range paths {
-		f, err := root.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	for fileIndex, path := range paths {
+		f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -214,10 +227,12 @@ func (r *Repo) hashBatch(root *os.Root, paths []string, infos []os.FileInfo) ([]
 		if err != nil {
 			return nil, err
 		}
-		if !info.Mode().IsRegular() || !os.SameFile(info, infos[i]) || info.Size() != infos[i].Size() || info.Mode() != infos[i].Mode() {
-			return nil, fmt.Errorf("file changed during capture: %q", p)
+		expected := infos[fileIndex]
+		if !info.Mode().IsRegular() || !os.SameFile(info, expected) ||
+			info.Size() != expected.Size() || info.Mode() != expected.Mode() {
+			return nil, fmt.Errorf("file changed during capture: %q", path)
 		}
-		cmd.Args = append(cmd.Args, fmt.Sprintf("/dev/fd/%d", 3+i))
+		cmd.Args = append(cmd.Args, fmt.Sprintf("/dev/fd/%d", 3+fileIndex))
 	}
 	data, err := run(cmd, nil)
 	return strings.Fields(string(data)), err
@@ -250,15 +265,15 @@ func (r *Repo) shadow(base string, entries map[string]domain.Entry, query ...str
 		paths = append(paths, p)
 	}
 	slices.Sort(paths)
-	for _, p := range paths {
-		if !ValidPath(p) {
-			return "", fmt.Errorf("invalid path %q", p)
+	for _, path := range paths {
+		if !ValidPath(path) {
+			return "", fmt.Errorf("invalid path %q", path)
 		}
-		e := entries[p]
+		e := entries[path]
 		if e.OID == "" {
 			e = domain.Entry{Mode: "0", OID: strings.Repeat("0", len(base))}
 		}
-		fmt.Fprintf(&buf, "%s %s\t%s\x00", e.Mode, e.OID, p)
+		fmt.Fprintf(&buf, "%s %s\t%s\x00", e.Mode, e.OID, path)
 	}
 	if _, err := index(buf.Bytes(), "update-index", "-z", "--index-info"); err != nil {
 		return "", err
@@ -271,16 +286,16 @@ func (r *Repo) Entries(tree string) (map[string]domain.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := map[string]domain.Entry{}
+	entries := map[string]domain.Entry{}
 	for _, line := range nul(out) {
 		header, p, _ := strings.Cut(line, "\t")
 		v := strings.Fields(header)
 		if !ValidPath(p) || len(v) != 3 || v[1] != "blob" || v[0] != "100644" && v[0] != "100755" {
 			return nil, fmt.Errorf("unsupported Git entry %q", line)
 		}
-		m[p] = domain.Entry{Mode: v[0], OID: v[2]}
+		entries[p] = domain.Entry{Mode: v[0], OID: v[2]}
 	}
-	return m, nil
+	return entries, nil
 }
 func (r *Repo) Blob(id string) ([]byte, error) { return r.Run(nil, "cat-file", "blob", id) }
 func (r *Repo) Store(data []byte) (string, error) {

@@ -3,12 +3,12 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
 )
 
 func objects(t *testing.T) *gitx.Repo {

@@ -10,8 +10,17 @@ import (
 	"syscall"
 	"time"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
+)
+
+const (
+	statusPass         = "PASS"
+	statusFail         = "FAIL"
+	statusInconclusive = "INCONCLUSIVE"
+
+	outcomeRegression     = "REGRESSION"
+	outcomeChangedFailure = "CHANGED_FAILURE"
 )
 
 type diagnostic struct{ b bytes.Buffer }
@@ -32,7 +41,9 @@ func execute(dir string, argv []string, timeout time.Duration) domain.Result {
 			cmd.Env = append(cmd.Env, e)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GOPROXY=off", "GONOPROXY=none", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOTELEMETRY=off", "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(cmd.Env,
+		"GOPROXY=off", "GONOPROXY=none", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOTELEMETRY=off", "GIT_TERMINAL_PROMPT=0",
+	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
@@ -41,20 +52,20 @@ func execute(dir string, argv []string, timeout time.Duration) domain.Result {
 	cmd.Stderr = &log
 	err := cmd.Run()
 	if ctx.Err() != nil {
-		return domain.Result{Status: "INCONCLUSIVE", Output: "verification timed out"}
+		return domain.Result{Status: statusInconclusive, Output: "verification timed out"}
 	}
 	if err == nil {
-		return domain.Result{Status: "PASS"}
+		return domain.Result{Status: statusPass}
 	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
-		return domain.Result{Status: "INCONCLUSIVE", Output: strings.ReplaceAll(err.Error(), dir, "<sandbox>")}
+		return domain.Result{Status: statusInconclusive, Output: strings.ReplaceAll(err.Error(), dir, "<sandbox>")}
 	}
 	text := strings.TrimSpace(strings.ReplaceAll(log.b.String(), dir, "<sandbox>"))
 	if text == "" {
 		text = err.Error()
 	}
-	return domain.Result{Status: "FAIL", Output: text}
+	return domain.Result{Status: statusFail, Output: text}
 }
 func Run(r *gitx.Repo, tree string, cfg Config) ([]domain.Result, error) {
 	var results []domain.Result
@@ -70,32 +81,46 @@ func Run(r *gitx.Repo, tree string, cfg Config) ([]domain.Result, error) {
 	}
 	return results, nil
 }
-func Compare(p *domain.Plan, baseline, candidate []domain.Result) {
+func Compare(plan *domain.Plan, baseline, candidate []domain.Result) {
 	if len(baseline) == 0 || len(candidate) != len(baseline) {
-		p.Tier = domain.Unverified
+		plan.Tier = domain.Unverified
 		return
 	}
-	p.Tier = domain.Verified
-	for i, b := range baseline {
-		c := candidate[i]
-		check := domain.Check{Baseline: b, Candidate: c, Outcome: "PASS"}
-		switch {
-		case b.Status == "PASS" && c.Status == "FAIL":
-			check.Outcome = "REGRESSION"
-			p.Tier = domain.Failed
-			p.Edges = append(p.Edges, domain.Edge{From: fmt.Sprintf("check:%d", i+1), To: p.Target, Evidence: domain.Demonstrated, PlanID: p.ID, Detail: c.Output})
-		case b.Status == "INCONCLUSIVE" || c.Status == "INCONCLUSIVE":
-			check.Outcome = "INCONCLUSIVE"
-		case b.Status == "FAIL" && c.Status == "FAIL":
-			check.Outcome = "PREEXISTING_FAILURE"
-			if b.Output != c.Output {
-				check.Outcome = "CHANGED_FAILURE"
-				p.Tier = domain.Failed
+	plan.Tier = domain.Verified
+	for index, before := range baseline {
+		after := candidate[index]
+		outcome := compareOutcome(before, after)
+		switch outcome {
+		case outcomeRegression:
+			plan.Tier = domain.Failed
+			plan.Edges = append(plan.Edges, domain.Edge{
+				From: fmt.Sprintf("check:%d", index+1), To: plan.Target, Evidence: domain.Demonstrated,
+				PlanID: plan.ID, Detail: after.Output,
+			})
+		case outcomeChangedFailure:
+			plan.Tier = domain.Failed
+		case statusPass:
+		default:
+			if plan.Tier != domain.Failed {
+				plan.Tier = domain.Unverified
 			}
 		}
-		if check.Outcome != "PASS" && p.Tier != domain.Failed {
-			p.Tier = domain.Unverified
+		plan.Checks = append(plan.Checks, domain.Check{Baseline: before, Candidate: after, Outcome: outcome})
+	}
+}
+
+func compareOutcome(before, after domain.Result) string {
+	switch {
+	case before.Status == statusPass && after.Status == statusFail:
+		return outcomeRegression
+	case before.Status == statusInconclusive || after.Status == statusInconclusive:
+		return statusInconclusive
+	case before.Status == statusFail && after.Status == statusFail:
+		if before.Output != after.Output {
+			return outcomeChangedFailure
 		}
-		p.Checks = append(p.Checks, check)
+		return "PREEXISTING_FAILURE"
+	default:
+		return statusPass
 	}
 }

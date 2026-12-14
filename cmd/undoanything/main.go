@@ -10,11 +10,11 @@ import (
 	"slices"
 	"strings"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
-	"undoanything/internal/sandbox"
-	"undoanything/internal/store"
-	"undoanything/internal/tx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/sandbox"
+	"github.com/lynicis/undoanything/internal/store"
+	"github.com/lynicis/undoanything/internal/tx"
 )
 
 const usage = `undoanything — selective rollback for Git worktrees
@@ -28,6 +28,29 @@ const usage = `undoanything — selective rollback for Git worktrees
   reattribute --to NAME [--from SEQ|NAME] [--path FILE] [--hunk N | --all | -p]
 Use --json for machine-readable output.`
 
+const (
+	cmdApply       = "apply"
+	cmdBegin       = "begin"
+	cmdDepend      = "depend"
+	cmdDiff        = "diff"
+	cmdEnd         = "end"
+	cmdHistory     = "history"
+	cmdImpact      = "impact"
+	cmdInit        = "init"
+	cmdList        = "list"
+	cmdReattribute = "reattribute"
+	cmdRecover     = "recover"
+	cmdRedo        = "redo"
+	cmdShow        = "show"
+	cmdStatus      = "status"
+	cmdSwitch      = "switch"
+	cmdTrust       = "trust"
+	cmdUndo        = "undo"
+	cmdVersion     = "version"
+
+	executionInterrupted = "INTERRUPTED"
+)
+
 type options struct {
 	force, export, restore, status, revoke          bool
 	json, all, pick                                 bool
@@ -37,34 +60,34 @@ type options struct {
 }
 
 func parse(args []string) (options, []string, error) {
-	var o options
+	var opts options
 	var pos []string
-	fs := flag.NewFlagSet("undoanything", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	fs.BoolVar(&o.json, "json", false, "")
-	fs.BoolVar(&o.all, "all", false, "")
-	fs.BoolVar(&o.pick, "p", false, "")
-	fs.BoolVar(&o.dry, "dry-run", false, "")
-	fs.BoolVar(&o.force, "force", false, "")
-	fs.BoolVar(&o.export, "export-conflict-bundle", false, "")
-	fs.BoolVar(&o.restore, "restore", false, "")
-	fs.BoolVar(&o.status, "status", false, "")
-	fs.BoolVar(&o.revoke, "revoke", false, "")
-	fs.BoolVar(&o.cascade, "cascade", false, "")
-	fs.BoolVar(&o.confirmTainted, "confirm-tainted", false, "")
-	fs.BoolVar(&o.confirmStructural, "confirm-structural", false, "")
-	fs.IntVar(&o.hunk, "hunk", 0, "")
-	fs.StringVar(&o.from, "from", domain.Unowned, "")
-	fs.StringVar(&o.to, "to", "", "")
-	fs.StringVar(&o.on, "on", "", "")
-	fs.StringVar(&o.path, "path", "", "")
-	fs.StringVar(&o.label, "label", "", "")
+	flags := flag.NewFlagSet("undoanything", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.BoolVar(&opts.json, "json", false, "")
+	flags.BoolVar(&opts.all, "all", false, "")
+	flags.BoolVar(&opts.pick, "p", false, "")
+	flags.BoolVar(&opts.dry, "dry-run", false, "")
+	flags.BoolVar(&opts.force, "force", false, "")
+	flags.BoolVar(&opts.export, "export-conflict-bundle", false, "")
+	flags.BoolVar(&opts.restore, "restore", false, "")
+	flags.BoolVar(&opts.status, "status", false, "")
+	flags.BoolVar(&opts.revoke, "revoke", false, "")
+	flags.BoolVar(&opts.cascade, "cascade", false, "")
+	flags.BoolVar(&opts.confirmTainted, "confirm-tainted", false, "")
+	flags.BoolVar(&opts.confirmStructural, "confirm-structural", false, "")
+	flags.IntVar(&opts.hunk, "hunk", 0, "")
+	flags.StringVar(&opts.from, "from", domain.Unowned, "")
+	flags.StringVar(&opts.to, "to", "", "")
+	flags.StringVar(&opts.on, "on", "", "")
+	flags.StringVar(&opts.path, "path", "", "")
+	flags.StringVar(&opts.label, "label", "", "")
 	for len(args) > 0 {
 		if strings.HasPrefix(args[0], "-") && args[0] != "-" {
-			if err := fs.Parse(args); err != nil {
-				return o, nil, err
+			if err := flags.Parse(args); err != nil {
+				return opts, nil, err
 			}
-			args = fs.Args()
+			args = flags.Args()
 		} else {
 			pos = append(pos, args[0])
 			args = args[1:]
@@ -72,22 +95,22 @@ func parse(args []string) (options, []string, error) {
 	}
 	if len(pos) > 0 {
 		allowed := map[string]string{
-			"begin": "label", "switch": "label", "depend": "on", "reattribute": "to from path all p hunk",
-			"trust": "revoke", "recover": "status restore", "gc": "dry-run",
-			"undo": "dry-run force cascade confirm-tainted confirm-structural export-conflict-bundle",
-			"redo": "dry-run force export-conflict-bundle", "apply": "dry-run force export-conflict-bundle",
+			cmdBegin: "label", cmdSwitch: "label", cmdDepend: "on", cmdReattribute: "to from path all p hunk",
+			cmdTrust: "revoke", cmdRecover: "status restore", "gc": "dry-run",
+			cmdUndo: "dry-run force cascade confirm-tainted confirm-structural export-conflict-bundle",
+			cmdRedo: "dry-run force export-conflict-bundle", cmdApply: "dry-run force export-conflict-bundle",
 		}
 		var err error
-		fs.Visit(func(f *flag.Flag) {
+		flags.Visit(func(f *flag.Flag) {
 			if f.Name != "json" && !slices.Contains(strings.Fields(allowed[pos[0]]), f.Name) {
 				err = fmt.Errorf("--%s is not valid for %s", f.Name, pos[0])
 			}
 		})
 		if err != nil {
-			return o, nil, err
+			return opts, nil, err
 		}
 	}
-	return o, pos, nil
+	return opts, pos, nil
 }
 
 type response struct {
@@ -121,7 +144,7 @@ type app struct {
 }
 
 func main() { os.Exit(app{}.run(".", os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
-func (a app) run(dir string, args []string, in io.Reader, out, stderr io.Writer) int {
+func (a app) run(dir string, args []string, input io.Reader, out, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "hook" {
 		return hook(dir, args[1:], out)
 	}
@@ -130,43 +153,47 @@ func (a app) run(dir string, args []string, in io.Reader, out, stderr io.Writer)
 		return 0
 	}
 	if args[0] == "--version" {
-		args[0] = "version"
+		args[0] = cmdVersion
 	}
-	o, pos, err := parse(args)
-	v := response{Plan: domain.Plan{Tier: domain.Unverified}}
-	a.o, a.out, a.in, a.prompt = o, &v, in, stderr
+	opts, pos, err := parse(args)
+	result := response{Plan: domain.Plan{Tier: domain.Unverified}}
+	a.o, a.out, a.in, a.prompt = opts, &result, input, stderr
 	if err == nil {
 		err = a.execute(dir, pos)
 	}
 	if err != nil {
-		code := domain.Unsupported
-		switch {
-		case errors.Is(err, gitx.ErrType):
-			code = domain.TypeMismatch
-		case errors.Is(err, tx.ErrChanged):
-			code = domain.ConcurrentWrite
-		case errors.Is(err, tx.ErrIndex):
-			code = domain.IndexConflict
-		}
-		if errors.Is(err, tx.ErrInterrupted) {
-			v.Execution = "INTERRUPTED"
-			v.Message = "Files may have changed. Stop and inspect recover --status before continuing."
-			v.Conflicts = append(v.Conflicts, domain.Conflict{Code: code, Detail: err.Error()})
-		} else {
-			v.Block(code, "", err.Error())
-		}
+		result.setError(err)
 	}
-	if o.json || slices.Contains(args, "--json") {
-		err = json.NewEncoder(out).Encode(v)
+	return result.write(out, stderr, opts.json || slices.Contains(args, "--json"))
+}
+func (v *response) setError(err error) {
+	code := domain.Unsupported
+	switch {
+	case errors.Is(err, gitx.ErrType):
+		code = domain.TypeMismatch
+	case errors.Is(err, tx.ErrChanged):
+		code = domain.ConcurrentWrite
+	case errors.Is(err, tx.ErrIndex):
+		code = domain.IndexConflict
+	}
+	if errors.Is(err, tx.ErrInterrupted) {
+		v.Execution = executionInterrupted
+		v.Message = "Files may have changed. Stop and inspect recover --status before continuing."
+		v.Conflicts = append(v.Conflicts, domain.Conflict{Code: code, Detail: err.Error()})
+	} else {
+		v.Block(code, "", err.Error())
+	}
+}
+func (v response) write(out, stderr io.Writer, jsonOutput bool) int {
+	if jsonOutput {
+		if err := json.NewEncoder(out).Encode(v); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	} else {
 		v.print(out)
-		err = nil
 	}
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if v.Execution == "INTERRUPTED" {
+	if v.Execution == executionInterrupted {
 		return 3
 	}
 	if v.Tier == domain.Blocked || v.Tier == domain.Failed && !v.Forced {
@@ -174,9 +201,8 @@ func (a app) run(dir string, args []string, in io.Reader, out, stderr io.Writer)
 	}
 	return 0
 }
-func (v response) print(out io.Writer) {
-	line := func(f string, args ...any) { fmt.Fprintf(out, f+"\n", args...) }
-	if v.Execution == "INTERRUPTED" {
+func (v response) printSummary(line func(string, ...any)) {
+	if v.Execution == executionInterrupted {
 		line("INTERRUPTED %s %s (plan tier: %s)", v.Kind, v.Target, v.Tier)
 	} else {
 		line("%s %s %s", v.Tier, v.Kind, v.Target)
@@ -184,7 +210,7 @@ func (v response) print(out io.Writer) {
 	if v.Message != "" {
 		line("%s", v.Message)
 	}
-	if v.Kind == "status" || v.Kind == "recover" {
+	if v.Kind == cmdStatus || v.Kind == cmdRecover {
 		line("active: %q; pending journal: %t", v.Active, v.Pending)
 		for _, c := range v.Unowned {
 			line("unowned: %q", c.Path)
@@ -199,6 +225,10 @@ func (v response) print(out io.Writer) {
 	if v.Feature != nil {
 		line("%s\t%s\t%q", v.Feature.Name, v.Feature.State, v.Feature.Label)
 	}
+}
+func (v response) print(out io.Writer) {
+	line := func(f string, args ...any) { fmt.Fprintf(out, f+"\n", args...) }
+	v.printSummary(line)
 	for _, s := range v.Segments {
 		line("#%d %s -> %s", s.Seq, s.Pre, s.Post)
 		for _, c := range s.Changes {
@@ -223,6 +253,9 @@ func (v response) print(out io.Writer) {
 	for _, group := range v.Cycles {
 		line("cycle: %s", strings.Join(group, ", "))
 	}
+	v.printPlanDetails(line)
+}
+func (v response) printPlanDetails(line func(string, ...any)) {
 	for i, c := range v.Checks {
 		line("check %d: baseline %s, candidate %s (%s)", i+1, c.Baseline.Status, c.Candidate.Status, c.Outcome)
 		if c.Candidate.Output != "" {
@@ -258,14 +291,14 @@ func (a *app) execute(dir string, pos []string) error {
 	cmd := pos[0]
 	a.out.Kind = cmd
 	want, ok := map[string]int{
-		"init": 0, "begin": 1, "switch": 1, "end": 0, "list": 0, "show": 1, "diff": 1,
-		"status": 0, "history": 0, "depend": 1, "reattribute": 0, "undo": 1, "impact": 1,
-		"trust": 0, "redo": 1, "apply": 1, "recover": 0, "gc": 0, "version": 0,
+		cmdInit: 0, cmdBegin: 1, cmdSwitch: 1, cmdEnd: 0, cmdList: 0, cmdShow: 1, cmdDiff: 1,
+		cmdStatus: 0, cmdHistory: 0, cmdDepend: 1, cmdReattribute: 0, cmdUndo: 1, cmdImpact: 1,
+		cmdTrust: 0, cmdRedo: 1, cmdApply: 1, cmdRecover: 0, "gc": 0, cmdVersion: 0,
 	}[cmd]
 	if !ok || len(pos) != want+1 {
 		return errors.New(usage)
 	}
-	if cmd == "version" {
+	if cmd == cmdVersion {
 		a.out.Message = "undoanything v0.1.0-alpha.1"
 		return nil
 	}
@@ -279,16 +312,21 @@ func (a *app) execute(dir string, pos []string) error {
 	if err != nil {
 		return err
 	}
-	a.db, err = store.Open(a.r.Data, cmd == "init")
+	a.db, err = store.Open(a.r.Data, cmd == cmdInit)
 	if err != nil {
 		return err
 	}
 	defer a.db.Close()
+	return a.executeRepo(cmd, name)
+}
+
+func (a *app) executeRepo(cmd, name string) error {
+	var err error
 	a.state, err = a.db.State()
 	if err != nil {
 		return err
 	}
-	if a.state.Revision == 0 && cmd != "init" {
+	if a.state.Revision == 0 && cmd != cmdInit {
 		return errors.New("run undoanything init first")
 	}
 	a.writer.Repo = a.r
@@ -301,21 +339,25 @@ func (a *app) execute(dir string, pos []string) error {
 	if journal != nil {
 		a.out.Checkpoint = journal.Operation.ID
 		a.out.Message = "Incomplete transaction: " + journal.Phase + "; use recover --restore."
-		if cmd == "status" {
+		if cmd == cmdStatus {
 			a.out.Active = a.state.Active
 			return nil
 		}
-		if cmd != "recover" {
+		if cmd != cmdRecover {
 			return errors.New("incomplete recovery journal")
 		}
 	}
+	return a.executeAfterJournal(cmd, name, journal)
+}
+
+func (a *app) executeAfterJournal(cmd, name string, journal *tx.Journal) error {
 	switch cmd {
-	case "history", "diff":
+	case cmdHistory, cmdDiff:
 		return a.inspect(cmd, name)
-	case "list", "show":
+	case cmdList, cmdShow:
 		needsSnapshot := false
 		for _, f := range a.state.Features {
-			if f.Removed() && (cmd == "list" || f.Name == name) {
+			if f.Removed() && (cmd == cmdList || f.Name == name) {
 				needsSnapshot = true
 				break
 			}
@@ -323,18 +365,23 @@ func (a *app) execute(dir string, pos []string) error {
 		if !needsSnapshot {
 			return a.inspect(cmd, name)
 		}
-	case "depend":
+	case cmdDepend:
 		return a.depend(name)
 	}
 	if err := a.r.Preflight(); err != nil {
 		return err
 	}
+	var err error
 	a.cfg, err = sandbox.Load(a.r)
 	if err != nil {
 		return err
 	}
 	a.writer.Limit = a.cfg.MaxBytes
-	if cmd == "trust" {
+	return a.executeConfigured(cmd, name, journal)
+}
+
+func (a *app) executeConfigured(cmd, name string, journal *tx.Journal) error {
+	if cmd == cmdTrust {
 		digest := domain.Digest(a.cfg)
 		a.out.Message = "Approved this configuration locally. Only run checks on trusted code."
 		if a.o.revoke {
@@ -348,12 +395,13 @@ func (a *app) execute(dir string, pos []string) error {
 		return err
 	}
 	a.trusted = approval == domain.Digest(a.cfg)
-	if cmd == "recover" {
+	if cmd == cmdRecover {
 		return a.recover(journal)
 	}
 	if cmd == "gc" {
 		return a.gc()
 	}
+	var err error
 	a.head, a.headLog, err = a.r.Head()
 	if err != nil {
 		return err
@@ -365,10 +413,15 @@ func (a *app) execute(dir string, pos []string) error {
 	if err := a.refreshStale(); err != nil {
 		return err
 	}
+	return a.executeCaptured(cmd, name)
+}
+
+func (a *app) executeCaptured(cmd, name string) error {
+	var err error
 	switch cmd {
-	case "list", "show":
+	case cmdList, cmdShow:
 		return a.inspect(cmd, name)
-	case "init":
+	case cmdInit:
 		if a.state.Revision != 0 {
 			return errors.New("already initialized")
 		}
@@ -378,15 +431,15 @@ func (a *app) execute(dir string, pos []string) error {
 		}
 		a.out.Message = "Initialized. Non-ignored untracked files enter local Git objects."
 		return a.record(cmd, "", a.tree)
-	case "status":
+	case cmdStatus:
 		a.out.Active = a.state.Active
 		if a.state.Active == "" {
 			a.out.Unowned, err = a.r.Diff(a.state.Last, a.tree)
 		}
 		return err
-	case "reattribute":
+	case cmdReattribute:
 		return a.reattribute()
-	case "undo", "redo", "impact", "apply":
+	case cmdUndo, cmdRedo, cmdImpact, cmdApply:
 		return a.rollback(cmd, name)
 	default:
 		return a.boundary(cmd, name)

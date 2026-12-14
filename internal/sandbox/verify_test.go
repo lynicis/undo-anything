@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 func setup(t *testing.T) *gitx.Repo {

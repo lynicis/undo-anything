@@ -14,40 +14,46 @@ import (
 type Repo struct{ Root, GitDir, Data string }
 
 func Open(dir string) (*Repo, error) {
-	r := &Repo{Root: dir}
-	v, err := r.Text("--version")
+	repo := &Repo{Root: dir}
+	version, err := repo.Text("--version")
 	if err != nil {
 		return nil, err
 	}
 	var major, minor int
-	if _, err := fmt.Sscanf(v, "git version %d.%d", &major, &minor); err != nil || major < 2 || major == 2 && minor < 38 {
-		return nil, fmt.Errorf("Git >= 2.38 required; got %q", v)
+	if _, err := fmt.Sscanf(version, "git version %d.%d", &major, &minor); err != nil ||
+		major < 2 || major == 2 && minor < 38 {
+		return nil, fmt.Errorf("Git >= 2.38 required; got %q", version)
 	}
-	root, err := r.Text("rev-parse", "--show-toplevel")
+	root, err := repo.Text("rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, err
 	}
-	r.Root = root
-	r.GitDir, err = r.Text("rev-parse", "--absolute-git-dir")
+	repo.Root = root
+	repo.GitDir, err = repo.Text("rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return nil, err
 	}
-	r.Data = filepath.Join(r.GitDir, "undoanything")
-	return r, nil
+	repo.Data = filepath.Join(repo.GitDir, "undoanything")
+	return repo, nil
 }
 
 func (r *Repo) cmd(args ...string) *exec.Cmd {
-	c := exec.Command("git", append([]string{"--no-replace-objects", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "commit.gpgSign=false", "-c", "merge.renormalize=false", "-c", "submodule.recurse=false"}, args...)...)
-	c.Dir = r.Root
+	command := exec.Command("git", append([]string{
+		"--no-replace-objects", "--literal-pathspecs",
+		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
+		"-c", "commit.gpgSign=false", "-c", "merge.renormalize=false", "-c", "submodule.recurse=false",
+	}, args...)...)
+	command.Dir = r.Root
 	for _, env := range os.Environ() {
 		if !strings.HasPrefix(env, "GIT_") {
-			c.Env = append(c.Env, env)
+			command.Env = append(command.Env, env)
 		}
 	}
-	c.Env = append(c.Env, "LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
-		"GIT_AUTHOR_NAME=UndoAnything", "GIT_COMMITTER_NAME=UndoAnything", "GIT_AUTHOR_EMAIL=local@invalid", "GIT_COMMITTER_EMAIL=local@invalid",
+	command.Env = append(command.Env, "LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_AUTHOR_NAME=UndoAnything", "GIT_COMMITTER_NAME=UndoAnything",
+		"GIT_AUTHOR_EMAIL=local@invalid", "GIT_COMMITTER_EMAIL=local@invalid",
 		"GIT_AUTHOR_DATE=2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z")
-	return c
+	return command
 }
 
 func run(c *exec.Cmd, input []byte) ([]byte, error) {
@@ -87,19 +93,19 @@ func (r *Repo) Merge(base, ours, theirs string) (string, error) {
 	if theirs == base || ours == theirs {
 		return ours, nil
 	}
-	b, err := r.Commit(base, "")
+	baseCommit, err := r.Commit(base, "")
 	if err != nil {
 		return "", err
 	}
-	a, err := r.Commit(ours, b)
+	oursCommit, err := r.Commit(ours, baseCommit)
 	if err != nil {
 		return "", err
 	}
-	z, err := r.Commit(theirs, b)
+	z, err := r.Commit(theirs, baseCommit)
 	if err != nil {
 		return "", err
 	}
-	out, err := r.Text("-c", "merge.renames=false", "merge-tree", "--write-tree", a, z)
+	out, err := r.Text("-c", "merge.renames=false", "merge-tree", "--write-tree", oursCommit, z)
 	if exited(err, 1) {
 		return "", nil
 	}

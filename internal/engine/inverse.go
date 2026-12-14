@@ -6,7 +6,7 @@ import (
 	"path"
 	"slices"
 
-	"undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/domain"
 )
 
 // Objects supplies deterministic answers about immutable, content-addressed trees.
@@ -24,159 +24,192 @@ func lines(b []byte) [][]byte {
 	return v
 }
 
+func validRange(lines domain.Range, size int) bool {
+	return lines.Start >= 0 && lines.Count >= 0 && lines.End() <= size
+}
+
+func shiftedStart(after domain.Range, drift []domain.Hunk) (int, bool) {
+	start := after.Start
+	for _, d := range drift {
+		if Intersects(after, d.Old, 0) {
+			return 0, false
+		}
+		if d.Old.End() <= after.Start {
+			start += d.New.Count - d.Old.Count
+		}
+	}
+	return start, true
+}
+
 // Reconstruct only the authorized inverse edits, independently of merge-tree.
 // A clean Git merge is accepted only if it agrees byte for byte.
 func project(pre, post, current []byte, edits, drift []domain.Hunk) ([]byte, domain.Code) {
 	old, base, now := lines(pre), lines(post), lines(current)
 	var result bytes.Buffer
 	cursor := 0
-	for _, h := range edits {
-		r := h.New
-		if h.Old.Start < 0 || h.Old.Count < 0 || h.Old.End() > len(old) || r.Start < 0 || r.Count < 0 || r.End() > len(base) {
+	for _, edit := range edits {
+		after := edit.New
+		if !validRange(edit.Old, len(old)) || !validRange(after, len(base)) {
 			return nil, domain.Spillover
 		}
-		context := bytes.Join(base[max(0, r.Start-3):min(len(base), r.End()+3)], nil)
+		context := bytes.Join(base[max(0, after.Start-3):min(len(base), after.End()+3)], nil)
 		if len(context) == 0 || bytes.Count(post, context) > 1 || bytes.Count(current, context) > 1 {
 			return nil, domain.Ambiguous
 		}
-		start := r.Start
-		for _, d := range drift {
-			if Intersects(r, d.Old, 0) {
-				return nil, domain.TextOverlap
-			}
-			if d.Old.End() <= r.Start {
-				start += d.New.Count - d.Old.Count
-			}
+		start, ok := shiftedStart(after, drift)
+		if !ok {
+			return nil, domain.TextOverlap
 		}
-		end := start + r.Count
-		if start < cursor || end > len(now) || !bytes.Equal(bytes.Join(now[start:end], nil), bytes.Join(base[r.Start:r.End()], nil)) {
+		end := start + after.Count
+		if start < cursor || end > len(now) ||
+			!bytes.Equal(bytes.Join(now[start:end], nil), bytes.Join(base[after.Start:after.End()], nil)) {
 			return nil, domain.Ambiguous
 		}
 		result.Write(bytes.Join(now[cursor:start], nil))
-		result.Write(bytes.Join(old[h.Old.Start:h.Old.End()], nil))
+		result.Write(bytes.Join(old[edit.Old.Start:edit.Old.End()], nil))
 		cursor = end
 	}
 	result.Write(bytes.Join(now[cursor:], nil))
 	return result.Bytes(), ""
 }
 
-func expected(o Objects, c, d domain.Change) ([]byte, domain.Code, error) {
-	if code := c.Divergence(d.New); code != "" {
+func expected(objects Objects, change, drift domain.Change) ([]byte, domain.Code, error) {
+	if code := change.Divergence(drift.New); code != "" {
 		return nil, code, nil
 	}
-	if d.Binary {
+	if drift.Binary {
 		return nil, domain.BinaryDivergence, nil
 	}
-	if len(d.Hunks) == 0 || len(c.Hunks) == 0 {
+	if len(drift.Hunks) == 0 || len(change.Hunks) == 0 {
 		return nil, domain.TextOverlap, nil
 	}
-	pre, err := o.Blob(c.Old.OID)
+	pre, err := objects.Blob(change.Old.OID)
 	if err != nil {
 		return nil, "", err
 	}
-	post, err := o.Blob(c.New.OID)
+	post, err := objects.Blob(change.New.OID)
 	if err != nil {
 		return nil, "", err
 	}
-	current, err := o.Blob(d.New.OID)
+	current, err := objects.Blob(drift.New.OID)
 	if err != nil {
 		return nil, "", err
 	}
-	b, code := project(pre, post, current, c.Hunks, d.Hunks)
+	b, code := project(pre, post, current, change.Hunks, drift.Hunks)
 	return b, code, nil
 }
 
-func step(o Objects, p *domain.Plan, current string, s domain.Segment) (string, error) {
-	diff, err := o.Diff(s.Post, current)
-	if err != nil {
-		return "", err
-	}
+func inverseFootprint(
+	objects Objects, plan *domain.Plan, seg domain.Segment, diff []domain.Change,
+) (map[string]domain.Entry, map[string][]byte, error) {
 	drift := map[string]domain.Change{}
-	for _, d := range diff {
-		drift[d.Path] = d
+	for _, change := range diff {
+		drift[change.Path] = change
 	}
 	want := map[string]domain.Entry{}
 	projected := map[string][]byte{}
-	for _, c := range s.Changes {
-		if d, changed := drift[c.Path]; changed {
-			if d.New == c.Old {
-				p.Notices = append(p.Notices, "ALREADY_REVERSED: "+c.Path)
+	for _, change := range seg.Changes {
+		if d, changed := drift[change.Path]; changed {
+			if d.New == change.Old {
+				plan.Notices = append(plan.Notices, "ALREADY_REVERSED: "+change.Path)
 				continue
 			}
-			data, code, err := expected(o, c, d)
+			data, code, err := expected(objects, change, d)
 			if err != nil {
-				return "", err
+				return nil, nil, err
 			}
 			if code != "" {
-				p.Block(code, c.Path, s.Feature)
+				plan.Block(code, change.Path, seg.Feature)
 				continue
 			}
-			projected[c.Path] = data
+			projected[change.Path] = data
 		}
-		want[c.Path] = c.Old
+		want[change.Path] = change.Old
 	}
-	if p.Tier == domain.Blocked || len(want) == 0 {
-		return current, nil
-	}
-	candidate, err := o.Merge(s.Post, current, s.Pre)
-	if err != nil {
-		return "", err
-	}
-	if candidate == "" {
-		for _, c := range s.Changes {
-			if _, ok := want[c.Path]; ok {
-				p.Block(domain.TextOverlap, c.Path, s.Feature)
-			}
-		}
-		return current, nil
-	}
-	actual, err := o.Diff(current, candidate)
-	if err != nil {
-		return "", err
-	}
-	for _, c := range actual {
-		entry, ok := want[c.Path]
-		matches := ok && entry == c.New
-		if b, partial := projected[c.Path]; partial && c.New.Mode == entry.Mode {
-			data, err := o.Blob(c.New.OID)
+	return want, projected, nil
+}
+
+func verifyInverse(
+	objects Objects, plan *domain.Plan, seg domain.Segment,
+	actual []domain.Change, want map[string]domain.Entry, projected map[string][]byte,
+) error {
+	for _, change := range actual {
+		entry, ok := want[change.Path]
+		matches := ok && entry == change.New
+		if b, partial := projected[change.Path]; partial && change.New.Mode == entry.Mode {
+			data, err := objects.Blob(change.New.OID)
 			if err != nil {
-				return "", err
+				return err
 			}
 			matches = bytes.Equal(data, b)
 		}
 		if !matches {
-			p.Block(domain.Spillover, c.Path, s.Feature)
+			plan.Block(domain.Spillover, change.Path, seg.Feature)
 		}
-		delete(want, c.Path)
+		delete(want, change.Path)
 	}
-	for _, c := range s.Changes {
-		if _, ok := want[c.Path]; ok {
-			p.Block(domain.Spillover, c.Path, "missing inverse edit")
+	for _, change := range seg.Changes {
+		if _, ok := want[change.Path]; ok {
+			plan.Block(domain.Spillover, change.Path, "missing inverse edit")
 		}
+	}
+	return nil
+}
+
+func step(objects Objects, plan *domain.Plan, current string, seg domain.Segment) (string, error) {
+	diff, err := objects.Diff(seg.Post, current)
+	if err != nil {
+		return "", err
+	}
+	want, projected, err := inverseFootprint(objects, plan, seg, diff)
+	if err != nil {
+		return "", err
+	}
+	if plan.Tier == domain.Blocked || len(want) == 0 {
+		return current, nil
+	}
+	candidate, err := objects.Merge(seg.Post, current, seg.Pre)
+	if err != nil {
+		return "", err
+	}
+	if candidate == "" {
+		for _, change := range seg.Changes {
+			if _, ok := want[change.Path]; ok {
+				plan.Block(domain.TextOverlap, change.Path, seg.Feature)
+			}
+		}
+		return current, nil
+	}
+	actual, err := objects.Diff(current, candidate)
+	if err != nil {
+		return "", err
+	}
+	if err := verifyInverse(objects, plan, seg, actual, want, projected); err != nil {
+		return "", err
 	}
 	return candidate, nil
 }
 
-func Inverse(o Objects, current string, segments []domain.Segment) (domain.Plan, error) {
-	p := domain.Plan{Tier: domain.Unverified, Before: current}
+func Inverse(objects Objects, current string, segments []domain.Segment) (domain.Plan, error) {
+	plan := domain.Plan{Tier: domain.Unverified, Before: current}
 	candidate := current
 	for _, s := range slices.Backward(segments) {
 		var err error
-		candidate, err = step(o, &p, candidate, s)
-		if err != nil || p.Tier == domain.Blocked {
-			return p, err
+		candidate, err = step(objects, &plan, candidate, s)
+		if err != nil || plan.Tier == domain.Blocked {
+			return plan, err
 		}
 	}
-	changes, err := o.Diff(current, candidate)
+	changes, err := objects.Diff(current, candidate)
 	if err != nil {
-		return p, err
+		return plan, err
 	}
 	for _, c := range changes {
-		p.Paths = append(p.Paths, c.Path)
+		plan.Paths = append(plan.Paths, c.Path)
 	}
-	slices.Sort(p.Paths)
-	p.After = candidate
-	return p, nil
+	slices.Sort(plan.Paths)
+	plan.After = candidate
+	return plan, nil
 }
 
 type Options struct {
@@ -185,68 +218,82 @@ type Options struct {
 	Staged, Skipped                            []string
 }
 
-func Undo(o Objects, s domain.State, current, target string, opt Options) (domain.Plan, error) {
-	p := impact(s, target, opt.Context, opt.ConfirmStructural)
-	p.Kind = "undo"
-	p.Before = current
-	f, ok := s.Features[target]
-	if !ok || target == domain.Unowned || s.Active != "" {
-		return p, fmt.Errorf("need a recorded feature and no open window")
-	}
-	if f.Removed() {
-		p.After = current
-		p.Notices = append(p.Notices, "ALREADY_REVERSED: "+target)
-		return p, nil
-	}
-	for _, e := range p.Edges {
-		if e.Evidence == domain.RuntimeRisk || e.Evidence == domain.Demonstrated || e.Evidence == domain.Structural && opt.ConfirmStructural && e.From != domain.Unowned {
+func checkUndoDependencies(plan *domain.Plan, opt Options) {
+	for _, edge := range plan.Edges {
+		if edge.Evidence == domain.RuntimeRisk || edge.Evidence == domain.Demonstrated ||
+			edge.Evidence == domain.Structural && opt.ConfirmStructural && edge.From != domain.Unowned {
 			continue
 		}
-		if !opt.Cascade || e.From == domain.Unowned {
-			p.Block(domain.DependencyBlock, e.Path, e.From+" -> "+e.To+" ("+e.Evidence+")")
+		if !opt.Cascade || edge.From == domain.Unowned {
+			plan.Block(domain.DependencyBlock, edge.Path, edge.From+" -> "+edge.To+" ("+edge.Evidence+")")
 		}
 	}
+}
+
+func checkUndoSegment(plan *domain.Plan, seg domain.Segment, opt Options) {
+	if seg.Tainted && !opt.ConfirmTainted {
+		plan.Block(domain.Unsupported, "", seg.Feature+": HEAD changed; requires --confirm-tainted")
+	}
+	for _, change := range seg.Changes {
+		if change.Excluded || path.Base(change.Path) == ".gitignore" || change.Path == ".undoanythingignore" {
+			plan.Block(domain.Unsupported, change.Path, "excluded image or snapshot policy change; restore manually")
+		}
+		if slices.Contains(opt.Staged, change.Path) {
+			plan.Block(domain.IndexConflict, change.Path, seg.Feature)
+		}
+		if slices.Contains(opt.Skipped, change.Path) {
+			plan.Block(domain.Unsupported, change.Path, "file exceeds size cap")
+		}
+		if domain.Artifact(change.Path) {
+			plan.Notices = append(plan.Notices, "dependency or migration artifact; review manually: "+change.Path)
+		}
+	}
+}
+
+func undoSegments(plan *domain.Plan, available []domain.Segment, opt Options) []domain.Segment {
 	var segments []domain.Segment
-	for _, seg := range s.Segments {
-		if seg.Feature != target && (!opt.Cascade || !slices.Contains(p.Cascade, seg.Feature)) {
+	for _, seg := range available {
+		if seg.Feature != plan.Target && (!opt.Cascade || !slices.Contains(plan.Cascade, seg.Feature)) {
 			continue
 		}
-		if seg.Tainted && !opt.ConfirmTainted {
-			p.Block(domain.Unsupported, "", seg.Feature+": HEAD changed; requires --confirm-tainted")
-		}
-		for _, c := range seg.Changes {
-			if c.Excluded || path.Base(c.Path) == ".gitignore" || c.Path == ".undoanythingignore" {
-				p.Block(domain.Unsupported, c.Path, "excluded image or snapshot policy change; restore manually")
-			}
-			if slices.Contains(opt.Staged, c.Path) {
-				p.Block(domain.IndexConflict, c.Path, seg.Feature)
-			}
-			if slices.Contains(opt.Skipped, c.Path) {
-				p.Block(domain.Unsupported, c.Path, "file exceeds size cap")
-			}
-			if domain.Artifact(c.Path) {
-				p.Notices = append(p.Notices, "dependency or migration artifact; review manually: "+c.Path)
-			}
-		}
+		checkUndoSegment(plan, seg, opt)
 		segments = append(segments, seg)
 	}
-	if p.Tier == domain.Blocked {
+	return segments
+}
+
+func Undo(objects Objects, state domain.State, current, target string, opt Options) (domain.Plan, error) {
+	plan := impact(state, target, opt.Context, opt.ConfirmStructural)
+	plan.Kind = "undo"
+	plan.Before = current
+	f, ok := state.Features[target]
+	if !ok || target == domain.Unowned || state.Active != "" {
+		return plan, fmt.Errorf("need a recorded feature and no open window")
+	}
+	if f.Removed() {
+		plan.After = current
+		plan.Notices = append(plan.Notices, "ALREADY_REVERSED: "+target)
+		return plan, nil
+	}
+	checkUndoDependencies(&plan, opt)
+	segments := undoSegments(&plan, state.Segments, opt)
+	if plan.Tier == domain.Blocked {
 		// Provide specific diagnostics alongside a dependency block, never an applicable tree.
 		if len(segments) > 0 {
-			detail, err := Inverse(o, current, segments)
+			detail, err := Inverse(objects, current, segments)
 			if err != nil {
-				return p, err
+				return plan, err
 			}
-			p.Conflicts = append(p.Conflicts, detail.Conflicts...)
+			plan.Conflicts = append(plan.Conflicts, detail.Conflicts...)
 		}
-		return p, nil
+		return plan, nil
 	}
-	inv, err := Inverse(o, current, segments)
+	inv, err := Inverse(objects, current, segments)
 	inv.Target = target
 	inv.Kind = "undo"
-	inv.Edges = p.Edges
-	inv.Cascade = p.Cascade
-	inv.Cycles = p.Cycles
-	inv.Notices = append(p.Notices, inv.Notices...)
+	inv.Edges = plan.Edges
+	inv.Cascade = plan.Cascade
+	inv.Cycles = plan.Cycles
+	inv.Notices = append(plan.Notices, inv.Notices...)
 	return inv, err
 }

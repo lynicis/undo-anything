@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/domain"
 )
 
 // A file entering coverage is not necessarily newly created. Remember names
@@ -18,37 +18,38 @@ func (r *Repo) Exclusions(skipped []string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := map[string]bool{}
+	excluded := map[string]bool{}
 	for _, p := range skipped {
-		m[domain.Digest(p)] = true
+		excluded[domain.Digest(p)] = true
 	}
 	for _, p := range nul(out) {
-		m[domain.Digest(p)] = true
+		excluded[domain.Digest(p)] = true
 	}
 	if _, err := os.Lstat(filepath.Join(r.Root, ".undoanythingignore")); err == nil {
-		out, err = r.Run(nil, "ls-files", "--cached", "--others", "--ignored", "--directory", "--exclude-from=.undoanythingignore", "-z")
+		out, err = r.Run(nil, "ls-files", "--cached", "--others", "--ignored", "--directory",
+			"--exclude-from=.undoanythingignore", "-z")
 		if err != nil {
 			return nil, err
 		}
 		for _, p := range nul(out) {
-			m[domain.Digest(p)] = true
+			excluded[domain.Digest(p)] = true
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	return m, nil
+	return excluded, nil
 }
 
-func Excluded(m map[string]bool, p string) bool {
-	if len(m) == 0 {
+func Excluded(excluded map[string]bool, path string) bool {
+	if len(excluded) == 0 {
 		return false
 	}
-	for i := range p {
-		if p[i] == '/' && m[domain.Digest(p[:i+1])] {
+	for i := range path {
+		if path[i] == '/' && excluded[domain.Digest(path[:i+1])] {
 			return true
 		}
 	}
-	return m[domain.Digest(p)]
+	return excluded[domain.Digest(path)]
 }
 
 func (r *Repo) checkAttributes(files []string) error {
@@ -77,19 +78,19 @@ func (r *Repo) CheckCoverage(changes []domain.Change, limit int64) error {
 	var paths []string
 	created := map[string]domain.Entry{}
 	count := 0
-	for _, c := range changes {
+	for _, change := range changes {
 		// A policy change can make a partially applied journal impossible to capture.
-		if filepath.Base(c.Path) == ".gitattributes" {
+		if filepath.Base(change.Path) == ".gitattributes" {
 			return errors.New("restore Git attribute policy manually")
 		}
-		if c.New.OID == "" {
+		if change.New.OID == "" {
 			continue
 		}
 		count++
-		ids.WriteString(c.New.OID + "\n")
-		if c.Old.OID == "" {
-			created[c.Path] = c.New
-			paths = append(paths, c.Path)
+		ids.WriteString(change.New.OID + "\n")
+		if change.Old.OID == "" {
+			created[change.Path] = change.New
+			paths = append(paths, change.Path)
 		}
 	}
 	if count == 0 {
@@ -109,6 +110,10 @@ func (r *Repo) CheckCoverage(changes []domain.Change, limit int64) error {
 			return errors.New("candidate file exceeds size cap")
 		}
 	}
+	return r.checkCreatedCoverage(paths, created)
+}
+
+func (r *Repo) checkCreatedCoverage(paths []string, created map[string]domain.Entry) error {
 	if len(created) == 0 {
 		return nil
 	}
@@ -116,7 +121,8 @@ func (r *Repo) CheckCoverage(changes []domain.Change, limit int64) error {
 		return err
 	}
 	// check-ignore rejects literal pathspec magic. The ./ prefix protects leading colons.
-	out, err = r.Run([]byte("./"+strings.Join(paths, "\x00./")+"\x00"), "--no-literal-pathspecs", "check-ignore", "-z", "--stdin")
+	input := []byte("./" + strings.Join(paths, "\x00./") + "\x00")
+	out, err := r.Run(input, "--no-literal-pathspecs", "check-ignore", "-z", "--stdin")
 	if err != nil && !exited(err, 1) {
 		return err
 	}

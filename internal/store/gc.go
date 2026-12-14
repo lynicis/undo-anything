@@ -5,7 +5,8 @@ import "encoding/json"
 type Expired struct{ Kind, ID, Tree string }
 
 func (s *Store) Expired(days int) ([]Expired, error) {
-	rows, err := s.db.Query(`SELECT kind,id,data FROM cache WHERE kind!='trust' AND created<unixepoch()-?1*86400 ORDER BY kind,id`, days)
+	rows, err := s.db.Query(`SELECT kind,id,data FROM cache
+		WHERE kind!='trust' AND created<unixepoch()-?1*86400 ORDER BY kind,id`, days)
 	if err != nil {
 		return nil, err
 	}

@@ -7,23 +7,23 @@ import (
 	"slices"
 	"strings"
 
-	"undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/domain"
 )
 
 // Keep shim overhead independent of snapshot size. Never kill or defer a
 // boundary midway through pinning a tree: that can lose ownership or Git locks.
 func hook(dir string, args []string, out io.Writer) int {
-	if len(args) > 0 && slices.Contains([]string{"begin", "end", "switch"}, args[0]) {
+	if len(args) > 0 && slices.Contains([]string{cmdBegin, cmdEnd, cmdSwitch}, args[0]) {
 		app{}.run(dir, args, strings.NewReader(""), out, io.Discard)
 		return 0
 	}
-	v := response{}
-	v.Kind = "hook"
-	v.Block(domain.Unsupported, "", "hook accepts only begin, end or switch")
+	result := response{}
+	result.Kind = "hook"
+	result.Block(domain.Unsupported, "", "hook accepts only begin, end or switch")
 	if slices.Contains(args, "--json") {
-		json.NewEncoder(out).Encode(v)
+		_ = json.NewEncoder(out).Encode(result) // A broken output stream must not fail the hook.
 	} else {
-		fmt.Fprintln(out, v.Tier, v.Conflicts[0].Detail)
+		fmt.Fprintln(out, result.Tier, result.Conflicts[0].Detail)
 	}
 	return 0
 }

@@ -10,16 +10,22 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/lynicis/undoanything/internal/domain"
 	_ "modernc.org/sqlite"
-	"undoanything/internal/domain"
 )
 
 // State and its segment footprints form a single versioned aggregate. Immutable
 // operations and expirable caches have separate lifetimes.
 const schema = `BEGIN IMMEDIATE;
 CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
-CREATE TABLE operations (revision INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data BLOB NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()));
-CREATE TABLE cache (kind TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL, created INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(kind,id));
+CREATE TABLE operations (
+	revision INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, data BLOB NOT NULL,
+	created INTEGER NOT NULL DEFAULT(unixepoch())
+);
+CREATE TABLE cache (
+	kind TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL,
+	created INTEGER NOT NULL DEFAULT(unixepoch()), PRIMARY KEY(kind,id)
+);
 PRAGMA user_version=1;
 COMMIT;`
 
@@ -34,54 +40,68 @@ func Open(dir string, init bool) (*Store, error) {
 			return nil, err
 		}
 	}
-	fi, err := os.Lstat(dir)
-	if err != nil || !fi.IsDir() {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
 		return nil, errors.New("missing or invalid metadata directory; run undoanything init")
 	}
 	path := filepath.Join(dir, "metadata.db")
+	if err := validateDatabaseFiles(path, init); err != nil {
+		return nil, err
+	}
+	lockFile, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lockFile.Close()
+		return nil, fmt.Errorf("repository locked: %w", err)
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(FULL)"}
+	database, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		lockFile.Close()
+		return nil, err
+	}
+	store := &Store{db: database, lock: lockFile}
+	database.SetMaxOpenConns(1)
+	if err := store.checkSchema(init); err != nil {
+		store.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func validateDatabaseFiles(path string, init bool) error {
 	for _, suffix := range []string{"", "-journal", "-wal", "-shm"} {
 		info, err := os.Lstat(path + suffix)
 		if os.IsNotExist(err) && (suffix != "" || init) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !info.Mode().IsRegular() {
-			return nil, errors.New("invalid database path")
+			return errors.New("invalid database path")
 		}
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return nil, err
-	}
-	s := &Store{lock: f}
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("repository locked: %w", err)
-	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(FULL)"}
-	s.db, err = sql.Open("sqlite", u.String())
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	s.db.SetMaxOpenConns(1)
-	var version int
-	if err = s.db.QueryRow("PRAGMA user_version").Scan(&version); err == nil {
-		switch {
-		case version == 0 && init:
-			_, err = s.db.Exec(schema)
-		case version != 1:
-			err = fmt.Errorf("unknown metadata version %d", version)
-		}
-	}
-	if err != nil {
-		s.Close()
-		return nil, err
-	}
-	return s, nil
+	return nil
 }
+
+func (s *Store) checkSchema(init bool) error {
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	switch {
+	case version == 0 && init:
+		_, err := s.db.Exec(schema)
+		return err
+	case version != 1:
+		return fmt.Errorf("unknown metadata version %d", version)
+	}
+	return nil
+}
+
 func (s *Store) Close() { s.db.Close(); s.lock.Close() }
 
 func (s *Store) State() (domain.State, error) {
@@ -98,29 +118,35 @@ func (s *Store) State() (domain.State, error) {
 	}
 	return state, err
 }
-func (s *Store) Record(state *domain.State, op domain.Operation) error {
+func (s *Store) Record(state *domain.State, operation domain.Operation) (err error) {
 	next := *state
 	next.Revision++
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
-	record, err := json.Marshal(op)
+	record, err := json.Marshal(operation)
 	if err != nil {
 		return err
 	}
-	tx, err := s.db.Begin()
+	transaction, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec("INSERT INTO operations(revision,id,data) VALUES(?,?,?)", next.Revision, op.ID, record); err != nil {
+	defer func() {
+		if rollbackErr := transaction.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
+		}
+	}()
+	if _, err := transaction.Exec(
+		"INSERT INTO operations(revision,id,data) VALUES(?,?,?)", next.Revision, operation.ID, record,
+	); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("INSERT OR REPLACE INTO state VALUES(1,?)", data); err != nil {
+	if _, err := transaction.Exec("INSERT OR REPLACE INTO state VALUES(1,?)", data); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := transaction.Commit(); err != nil {
 		return err
 	}
 	*state = next
@@ -135,26 +161,26 @@ func (s *Store) History() ([]domain.Operation, error) {
 	var ops []domain.Operation
 	for rows.Next() {
 		var b []byte
-		var op domain.Operation
+		var operation domain.Operation
 		if err := rows.Scan(&b); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(b, &op); err != nil {
+		if err := json.Unmarshal(b, &operation); err != nil {
 			return nil, err
 		}
-		ops = append(ops, op)
+		ops = append(ops, operation)
 	}
 	return ops, rows.Err()
 }
 
 func (s *Store) Operation(id string) (domain.Operation, error) {
-	var op domain.Operation
+	var operation domain.Operation
 	var data []byte
 	if err := s.db.QueryRow("SELECT data FROM operations WHERE id=?", id).Scan(&data); err != nil {
-		return op, err
+		return operation, err
 	}
-	err := json.Unmarshal(data, &op)
-	return op, err
+	err := json.Unmarshal(data, &operation)
+	return operation, err
 }
 
 func (s *Store) Put(kind, id string, value any) error {

@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/gitx"
 	"golang.org/x/sys/unix"
-	"undoanything/internal/domain"
-	"undoanything/internal/gitx"
 )
 
 var ErrChanged = errors.New("concurrent write or path collision")
@@ -27,34 +27,34 @@ func (w Writer) parent(p string, create bool) (int, string, error) {
 	}
 	parts := strings.Split(p, "/")
 	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_DIRECTORY
-	fd, err := unix.Open(w.Repo.Root, flags, 0)
+	dirFD, err := unix.Open(w.Repo.Root, flags, 0)
 	if err != nil {
 		return -1, "", err
 	}
 	for _, name := range parts[:len(parts)-1] {
-		next, err := unix.Openat(fd, name, flags, 0)
+		next, err := unix.Openat(dirFD, name, flags, 0)
 		if !create && errors.Is(err, unix.ENOENT) {
 			// Keep the closest existing ancestor for the device check.
-			return fd, "", nil
+			return dirFD, "", nil
 		}
 		if create && errors.Is(err, unix.ENOENT) {
-			if err = unix.Mkdirat(fd, name, 0755); err == nil {
-				err = unix.Fsync(fd)
+			if err = unix.Mkdirat(dirFD, name, 0755); err == nil {
+				err = unix.Fsync(dirFD)
 			}
 			if err == nil {
-				next, err = unix.Openat(fd, name, flags, 0)
+				next, err = unix.Openat(dirFD, name, flags, 0)
 			}
 		}
-		unix.Close(fd)
+		unix.Close(dirFD)
 		if err != nil {
 			return -1, "", err
 		}
-		fd = next
+		dirFD = next
 	}
-	return fd, parts[len(parts)-1], nil
+	return dirFD, parts[len(parts)-1], nil
 }
 func check(fd int, name string, old domain.Entry) (os.FileMode, error) {
-	f, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	fileFD, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if errors.Is(err, unix.ENOENT) && old.OID == "" {
 		// Git records executability but not who was allowed to read the file.
 		return 0600, nil
@@ -62,7 +62,7 @@ func check(fd int, name string, old domain.Entry) (os.FileMode, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s: %v", ErrChanged, name, err)
 	}
-	file := os.NewFile(uintptr(f), name)
+	file := os.NewFile(uintptr(fileFD), name)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
@@ -71,15 +71,15 @@ func check(fd int, name string, old domain.Entry) (os.FileMode, error) {
 	if !info.Mode().IsRegular() || gitx.Mode(info) != old.Mode {
 		return 0, fmt.Errorf("%w: %s", ErrChanged, name)
 	}
-	var h hash.Hash = sha1.New()
+	var digest hash.Hash = sha1.New()
 	if len(old.OID) == 64 {
-		h = sha256.New()
+		digest = sha256.New()
 	}
-	fmt.Fprintf(h, "blob %d\x00", info.Size())
-	if _, err := io.Copy(h, file); err != nil {
+	fmt.Fprintf(digest, "blob %d\x00", info.Size())
+	if _, err := io.Copy(digest, file); err != nil {
 		return 0, err
 	}
-	if fmt.Sprintf("%x", h.Sum(nil)) != old.OID {
+	if fmt.Sprintf("%x", digest.Sum(nil)) != old.OID {
 		return 0, fmt.Errorf("%w: %s", ErrChanged, name)
 	}
 	return info.Mode().Perm(), nil
@@ -94,95 +94,117 @@ func (w Writer) Check(changes []domain.Change) error {
 	if err != nil {
 		return err
 	}
-	for _, c := range changes {
-		for _, p := range staged {
-			if c.Path == p || strings.HasPrefix(c.Path, p+"/") || strings.HasPrefix(p, c.Path+"/") {
-				return fmt.Errorf("%w: %s", ErrIndex, p)
+	for _, change := range changes {
+		for _, path := range staged {
+			if change.Path == path ||
+				strings.HasPrefix(change.Path, path+"/") || strings.HasPrefix(path, change.Path+"/") {
+				return fmt.Errorf("%w: %s", ErrIndex, path)
 			}
 		}
-		fd, name, err := w.parent(c.Path, false)
-		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrChanged, c.Path, err)
-		}
-		// Even a deletion must be recoverable by installing a payload here.
-		var parent unix.Stat_t
-		if err = unix.Fstat(fd, &parent); err == nil {
-			if parent.Dev != payload.Dev {
-				err = fmt.Errorf("cannot restore %q from Git directory: %w", c.Path, unix.EXDEV)
-			} else if name != "" || c.Old.OID != "" {
-				_, err = check(fd, name, c.Old)
-			}
-		}
-		unix.Close(fd)
-		if err != nil {
+		if err := w.checkPath(change, &payload); err != nil {
 			return err
 		}
 	}
 	return w.Repo.CheckCoverage(changes, w.Limit)
 }
-func (w Writer) write(c domain.Change) error {
-	fd, name, err := w.parent(c.Path, c.New.OID != "")
+
+func (w Writer) checkPath(change domain.Change, payload *unix.Stat_t) error {
+	dirFD, name, err := w.parent(change.Path, false)
 	if err != nil {
-		return fmt.Errorf("%w: %q: %v", ErrChanged, c.Path, err)
+		return fmt.Errorf("%w: %s: %v", ErrChanged, change.Path, err)
 	}
-	defer unix.Close(fd)
-	if c.New.OID == "" {
-		if _, err := check(fd, name, c.Old); err != nil {
-			return err
-		}
-		if err := unix.Unlinkat(fd, name, 0); err != nil {
-			return err
-		}
-	} else {
-		data, err := w.Repo.Blob(c.New.OID)
-		if err != nil {
-			return err
-		}
-		perm, err := check(fd, name, c.Old)
-		if err != nil {
-			return err
-		}
-		if c.New.Mode != c.Old.Mode {
-			perm &^= 0111
-			if c.New.Mode == "100755" {
-				perm |= (perm&0444)>>2 | 0100
-			}
-		}
-		f, err := os.CreateTemp(w.Repo.Data, "payload-*")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		if _, err = f.Write(data); err == nil {
-			err = f.Chmod(perm)
-		}
-		if err == nil {
-			err = f.Sync()
-		}
-		if closeErr := f.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return err
-		}
-		w.event("temp:" + c.Path)
-		if _, err = check(fd, name, c.Old); err != nil {
-			return err
-		}
-		if c.Old.OID == "" {
-			// linkat, unlike rename, cannot overwrite an unexpected new file.
-			err = unix.Linkat(unix.AT_FDCWD, f.Name(), fd, name, 0)
-		} else {
-			err = unix.Renameat(unix.AT_FDCWD, f.Name(), fd, name)
-		}
-		if err != nil {
-			return fmt.Errorf("install %s: %w", filepath.Base(c.Path), err)
-		}
-	}
-	w.event("write:" + c.Path)
-	if err := unix.Fsync(fd); err != nil {
+	defer unix.Close(dirFD)
+	// Even a deletion must be recoverable by installing a payload here.
+	var parent unix.Stat_t
+	if err := unix.Fstat(dirFD, &parent); err != nil {
 		return err
 	}
-	w.event("sync:" + c.Path)
+	if parent.Dev != payload.Dev {
+		return fmt.Errorf("cannot restore %q from Git directory: %w", change.Path, unix.EXDEV)
+	}
+	if name != "" || change.Old.OID != "" {
+		_, err := check(dirFD, name, change.Old)
+		return err
+	}
+	return nil
+}
+
+func (w Writer) write(change domain.Change) error {
+	dirFD, name, err := w.parent(change.Path, change.New.OID != "")
+	if err != nil {
+		return fmt.Errorf("%w: %q: %v", ErrChanged, change.Path, err)
+	}
+	defer unix.Close(dirFD)
+	if change.New.OID != "" {
+		return w.replace(dirFD, name, change)
+	}
+	if _, err := check(dirFD, name, change.Old); err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(dirFD, name, 0); err != nil {
+		return err
+	}
+	return w.syncChange(dirFD, change.Path)
+}
+
+func (w Writer) replace(dirFD int, name string, change domain.Change) error {
+	data, err := w.Repo.Blob(change.New.OID)
+	if err != nil {
+		return err
+	}
+	perm, err := check(dirFD, name, change.Old)
+	if err != nil {
+		return err
+	}
+	if change.New.Mode != change.Old.Mode {
+		perm &^= 0111
+		if change.New.Mode == "100755" {
+			perm |= (perm&0444)>>2 | 0100
+		}
+	}
+	file, err := os.CreateTemp(w.Repo.Data, "payload-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if err := writePayload(file, data, perm); err != nil {
+		return err
+	}
+	w.event("temp:" + change.Path)
+	if _, err = check(dirFD, name, change.Old); err != nil {
+		return err
+	}
+	if change.Old.OID == "" {
+		// linkat, unlike rename, cannot overwrite an unexpected new file.
+		err = unix.Linkat(unix.AT_FDCWD, file.Name(), dirFD, name, 0)
+	} else {
+		err = unix.Renameat(unix.AT_FDCWD, file.Name(), dirFD, name)
+	}
+	if err != nil {
+		return fmt.Errorf("install %s: %w", filepath.Base(change.Path), err)
+	}
+	return w.syncChange(dirFD, change.Path)
+}
+
+func writePayload(file *os.File, data []byte, perm os.FileMode) error {
+	_, err := file.Write(data)
+	if err == nil {
+		err = file.Chmod(perm)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func (w Writer) syncChange(dirFD int, path string) error {
+	w.event("write:" + path)
+	if err := unix.Fsync(dirFD); err != nil {
+		return err
+	}
+	w.event("sync:" + path)
 	return nil
 }

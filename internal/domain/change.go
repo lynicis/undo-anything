@@ -61,7 +61,10 @@ func Risk(p string, patch []byte) string {
 	}
 	switch path.Ext(p) {
 	case ".go", ".ts", ".tsx", ".js", ".py":
-		for _, marker := range []string{"func init(", "reflect.", "os.Getenv(", "os.LookupEnv(", "context.WithValue(", "process.env", "os.environ", "os.getenv("} {
+		for _, marker := range []string{
+			"func init(", "reflect.", "os.Getenv(", "os.LookupEnv(",
+			"context.WithValue(", "process.env", "os.environ", "os.getenv(",
+		} {
 			if bytes.Contains(patch, []byte(marker)) {
 				return "unverified runtime behavior: " + marker
 			}
@@ -70,13 +73,16 @@ func Risk(p string, patch []byte) string {
 	return ""
 }
 
-func Artifact(p string) bool {
-	p = strings.ToLower(p)
-	switch path.Base(p) {
-	case "go.mod", "go.sum", "go.work", "go.work.sum", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "cargo.toml", "pyproject.toml", "requirements.txt", "pom.xml", "gemfile", "composer.json", "terraform.tfstate", ".terraform.lock.hcl":
+func Artifact(name string) bool {
+	name = strings.ToLower(name)
+	switch path.Base(name) {
+	case "go.mod", "go.sum", "go.work", "go.work.sum", "package.json", "package-lock.json", "pnpm-lock.yaml",
+		"yarn.lock", "bun.lockb", "cargo.toml", "pyproject.toml", "requirements.txt", "pom.xml", "gemfile",
+		"composer.json", "terraform.tfstate", ".terraform.lock.hcl":
 		return true
 	}
-	return strings.HasSuffix(p, ".lock") || strings.Contains("/"+p, "/migrations/") || strings.HasSuffix(p, ".sql")
+	return strings.HasSuffix(name, ".lock") || strings.Contains("/"+name, "/migrations/") ||
+		strings.HasSuffix(name, ".sql")
 }
 
 // Divergence returns a conflict when line merging would violate an atomic rule.

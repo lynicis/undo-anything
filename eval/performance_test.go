@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"undoanything/internal/domain"
-	"undoanything/internal/engine"
-	"undoanything/internal/gitx"
+	"github.com/lynicis/undoanything/internal/domain"
+	"github.com/lynicis/undoanything/internal/engine"
+	"github.com/lynicis/undoanything/internal/gitx"
 )
 
 func BenchmarkRepository(b *testing.B) {
