@@ -1,41 +1,67 @@
 # UndoAnything
 
-Undo a named feature without moving HEAD or staging a change. Use ordinary `git revert` for isolated committed changes. UndoAnything is for interleaved edits recorded in one Git worktree, including uncommitted work. It cannot reconstruct ownership before you start recording.
+**We build feature by feature. Why can’t we undo feature by feature?**
 
-## Quick start
+Git records commits. But a feature can span several commits, share files with another feature, or still be uncommitted when you decide to drop it. If the feature lives neatly in one commit, use `git revert`. If its edits are interleaved with work you want to keep, a commit isn’t the right unit of undo.
 
-Linux or macOS, Git **2.38+**, Go **1.25+** to build. No cgo, server, API key or network access is required at runtime. Building from source needs the modules in `go.sum`.
+UndoAnything lets you **name the work as you do it, then undo it by name**. Start on `search`, switch to `theme`, then come back to `search`. Later, preview what removing `search` would change. If the rollback can be applied, UndoAnything updates the working tree without moving `HEAD`, rewriting history, or staging changes. If the edits overlap or other work depends on `search`, review the plan instead of assuming the two features are independent.
+
+UndoAnything works alongside Git, not instead of it. It records work locally in one Git worktree and cannot infer which feature owned an edit before you started recording.
+
+## Try it: drop search, keep the theme
+
+Build from this repository on Linux or macOS. You’ll need Git **2.38+** and Go **1.25+**. A source build needs the modules in `go.sum`; at runtime there’s no cgo, server, API key, or network requirement for UndoAnything itself.
 
 ```sh
 CGO_ENABLED=0 go install ./cmd/undoanything
 cd /path/to/your/repo
-undoanything init
-undoanything begin search --label 'editor session'
-# edit and save files
-undoanything switch theme
-# make independent edits
-undoanything end
-undoanything status --json
-undoanything impact search
-undoanything undo search --dry-run --json
-undoanything apply PLAN_ID    # or: undoanything undo search
-undoanything redo search
 ```
 
-**Before `init`**, exclude secrets. Regular tracked files and non-ignored untracked files enter local Git objects, even on inspection that captures a snapshot. Git ignore rules protect untracked files; add Git-style patterns to `.undoanythingignore` at the root to exclude tracked or untracked paths. `.undoanything/config.toml` is not attributed. Files over 5 MiB are skipped by default and reported. Snapshots are not private encryption: anyone with access to the Git object store, a mirror or backups may see them. Do not mirror `refs/undoanything/*` to a remote.
+> **Exclude secrets before `init`.** Tracked regular files and non-ignored untracked regular files can enter the local Git object store, even during inspection that captures a snapshot. Use `.gitignore` for untracked files and Git-style patterns in `.undoanythingignore` at the repo root to exclude tracked or untracked paths. `.undoanything/config.toml` is not attributed. Files over 5 MiB are skipped and reported by default. Snapshots aren’t encrypted; don’t mirror `refs/undoanything/*` to a remote.
 
-One window is open per worktree. Reopen a name to append another segment. `switch` ends and starts at the same boundary. A change of HEAD inside a window taints it; inspect it and explicitly use `undo NAME --confirm-tainted` if appropriate. Committing **after** `end` does not change attribution. Use `git worktree` for parallel windows. A gap after initialization, between windows or after `end` is `unowned`. Inspect the pending gap with `status` and recorded gaps with `show unowned`.
+```sh
+undoanything init
+undoanything begin search
+# Implement part of search and save your files.
+undoanything switch theme
+# Make and save independent theme edits.
+undoanything switch search
+# Finish search and save your files again.
+undoanything end
 
-`hook begin NAME`, `hook switch NAME` and `hook end` are optional agent lifecycle shims. They run exactly one normal boundary **synchronously**, print its result and exit zero even if it failed. Check the tier and `status` for missed events. A full snapshot can take seconds; don't put a deadline on it or run it asynchronously. Use the normal commands if the caller must stop on failure.
+undoanything impact search
+undoanything undo search --dry-run --json
+```
 
-- `list`, `show NAME`, `diff NAME`, `history` and `impact NAME` inspect local history. `depend client --on api` records `client → api`.
-- `reattribute --to NAME [-p]` prompts for hunks from the latest gap. Use `--from SEGMENT_NUMBER` or `--from NAME` to select a different source, `--path FILE --hunk N` for a one-based selection, or `--all` for the whole selection. The destination may be `unowned`. Binary and mode changes move as whole files; move a rename as a complete segment. This changes ownership, not live bytes. Segment numbers follow chronological order and may change after splitting.
-- `undo NAME [--cascade]` processes selected segments newest first. Review the proposed cascade and cycles before allowing it. Intersecting unowned changes cannot be cascaded; resolve or reattribute them explicitly. `redo NAME` reverses the **actual undo**, including its cascade, not the original patch. Disjoint later edits can merge; intersecting later edits are reported as `UNDONE_STALE` by `show` and `list` and block redo.
-- `--dry-run` plans without working-tree writes. `apply PLAN_ID` recomputes the plan, checks the saved inputs and reruns candidate verification. A changed snapshot, HEAD, staged-path set, configuration, trust or metadata invalidates it. `--export-conflict-bundle` writes private JSON under the Git metadata directory on conflict or regression. Review it before sharing: changed lines and diagnostic output can contain secrets.
-- Inspection and rollback commands accept `--json`. Exit 0 means completed, 1 means output error, 2 means blocked or failed verification. **Exit 3 / `execution: "INTERRUPTED"` means files may already have changed.** Stop and inspect `recover --status` before continuing. In this case `tier` describes the plan, not completion. Check the exit status before relying on any result.
-- `CLEAN_UNVERIFIED` is **not** a safety guarantee. `CLEAN_VERIFIED` means configured checks passed, not that code is semantically independent. `BLOCKED` cannot be forced. `FAILED_VERIFY` leaves files alone unless `--force` is explicitly given; the failure and override stay visible in history. `impact` identifies the plan that produced each demonstrated regression.
+The preview doesn’t change working-tree files. If the plan looks right, replace `PLAN_ID` with the ID from the preview:
 
-## Local checks
+```sh
+undoanything apply PLAN_ID
+```
+
+With independent edits, both `search` segments are removed and `theme` stays. Changed inputs invalidate a saved plan; preview again rather than applying a stale one. Use `undoanything undo search` to plan and apply in one command, or `undoanything redo search` to reverse the undo.
+
+## Record by feature, commit with Git
+
+- **Name the active work.** `begin NAME` opens a recording window; `switch NAME` closes it and opens the next at the same boundary. Reusing a name appends a segment. There’s one open window per worktree; use separate Git worktrees for parallel windows.
+- **Commit after `end`.** That doesn’t change attribution. Moving `HEAD` during a window taints it: inspect it before deciding whether to use `undo NAME --confirm-tainted`.
+- **Account for gaps.** Edits outside a window after initialization are `unowned`. `status` shows the pending gap; `show unowned` shows recorded gaps. `reattribute --to NAME [-p]` moves ownership, not file contents. The source defaults to the latest gap; use `--from SEGMENT_NUMBER` or `--from NAME` to choose another. Select with `--path FILE --hunk N` (one-based) or `--all`. Binary and mode changes move as whole files; move a rename as a complete segment. Segment numbers can change after splitting. `unowned` can also be the destination.
+- **Inspect what was recorded.** Use `list`, `show NAME`, `diff NAME`, `history`, and `impact NAME`. Inspection and rollback commands accept `--json`.
+- **Optional agent hooks.** `hook begin NAME`, `hook switch NAME`, and `hook end` run one normal boundary synchronously but exit zero even on failure. Check their output and `status` for missed events. Full snapshots can take seconds; don’t run the hooks asynchronously or put a deadline on them. Use normal commands when the caller must stop on failure.
+
+## Know what an undo would take with it
+
+Undo processes the selected segments newest first. Record a known dependency with `depend client --on api`. If you want to remove the dependents too, review the proposed `--cascade` and any cycles first. A cascade can’t include intersecting `unowned` changes: resolve or reattribute them explicitly.
+
+Redo reverses the **undo that actually ran**, including its cascade. Disjoint later edits can merge; intersecting edits make redo stale (`UNDONE_STALE` in `show` and `list`) and block it.
+
+`apply PLAN_ID` recomputes the plan and reruns candidate verification. Changes to the snapshot, `HEAD`, staged-path set, configuration, trust, or metadata invalidate a saved plan. On conflict or regression, `--export-conflict-bundle` can save diagnostic JSON under Git metadata. Review it before sharing: changed lines and diagnostic output may contain secrets.
+
+- `CLEAN_UNVERIFIED` means there’s no verification guarantee. `CLEAN_VERIFIED` means configured checks passed, not that the features are semantically independent.
+- `BLOCKED` can’t be forced. `FAILED_VERIFY` leaves files alone unless you explicitly pass `--force`; history records the failure and override. `impact` identifies the plan that produced each demonstrated regression.
+- Exit `0` means completed, `1` means an output error, and `2` means blocked or failed verification. **Exit `3` / `execution: "INTERRUPTED"` means files may already have changed.** Stop and run `undoanything recover --status`. After an interruption, `tier` describes the plan, not whether it completed.
+
+## Verify with your own checks
 
 Optional `.undoanything/config.toml`:
 
@@ -48,23 +74,23 @@ max_file_bytes = 5242880
 retention_days = 30
 ```
 
-Review the configuration **and code being tested**, then run `undoanything trust`. Approval is bound to the parsed configuration and kept in the local SQLite database, not in the project. Changed settings need fresh approval. `trust --revoke` withdraws it. Without approval the commands do not run and the plan stays unverified. Commands are literal argv arrays, not shell strings.
+Review both the configuration and the code being tested before running `undoanything trust`. Approval is stored locally, tied to the parsed configuration; changed settings need fresh approval. Use `undoanything trust --revoke` to withdraw it. Without approval, checks don’t run. Commands are literal argument arrays, not shell strings.
 
-Each check gets its own fresh detached worktree with raw snapshot bytes. Only fully passing baselines are cached, keyed by tree and configuration. A passing baseline followed by a failing or crashing candidate is a demonstrated regression. Matching failure diagnostics on both sides are reported as preexisting, not a pass. Different diagnostics (`CHANGED_FAILURE`) require review or an explicit override, even when both runs failed. Missing executables and timeouts are inconclusive.
+Checks run against raw snapshot bytes in fresh detached worktrees. Only fully passing baselines are cached, keyed by tree and configuration. A passing baseline followed by a failing or crashing candidate demonstrates a regression. Matching failures are preexisting, not a pass; changed failure diagnostics (`CHANGED_FAILURE`) need review or an explicit override. Missing executables and timeouts are inconclusive.
 
-**This isolates checkouts, not processes.** Trusted checks can still access the host, Git metadata and network. Use an external OS/container boundary if needed. Go module downloads are disabled for these checks. No package manager, dependency regeneration or migration runs automatically. Lockfiles and migrations require review. External state, unsaved editor buffers and runtime behavior are not rolled back.
+**Separate checkouts are not a sandbox.** Trusted checks can access the host, Git metadata, and network. Use OS or container isolation if needed. Go module downloads are disabled during checks. Nothing automatically installs dependencies, regenerates lockfiles, or runs migrations. Review those changes separately. Unsaved buffers, external state, and runtime behavior aren’t rolled back.
 
-Trusted analyzers add `STRUCTURAL` edges to `impact` and `undo`. Go resolves references using `go/packages` and `go/types` with the local toolchain, module cache and cgo disabled. TypeScript and Python use syntax heuristics for single-line named imports of local declarations, including aliases. They do not run interpreters or handle arbitrary re-exports, dynamic imports or multiline syntax. Review missing-package notices. `--confirm-structural` accepts the risk of leaving a named dependent in place; `--cascade` includes it instead. Neither bypasses intersecting `unowned` edits or text conflicts. Runtime hints such as environment lookups and migrations are advisory only. No evidence is not proof of independence.
+Trusted analyzers add `STRUCTURAL` dependency evidence to `impact` and `undo`. The Go analyzer uses the local toolchain and module cache with cgo disabled; review missing-package notices. TypeScript and Python use heuristics for single-line named imports of local declarations, including aliases. They don’t handle arbitrary re-exports, dynamic imports, or multiline syntax. `--confirm-structural` accepts the risk of leaving a named dependent in place; `--cascade` includes it instead. Neither bypasses text conflicts or intersecting `unowned` edits. Runtime hints are advisory, and no evidence isn’t proof of independence.
 
-## Recovery and retention
+## Working-tree limits, recovery, and retention
 
-Save files, pause other writers and finish merges/rebases/cherry-picks first. Affected paths cannot be staged. Symlink mutations, sparse checkout, submodules, Git LFS and custom merge drivers are unsupported. File content and the Git executable bit are recorded, not ACLs, extended attributes, timestamps or empty directories. The metadata and checkout must support same-filesystem atomic replacement.
+Save files, pause other writers, and finish merges, rebases, or cherry-picks before applying a rollback. Affected paths must not be staged. Sparse checkouts, submodules, Git LFS, custom merge drivers, and symlink mutations are unsupported. Snapshots record file contents and the Git executable bit, not ACLs, extended attributes, timestamps, or empty directories. Recreated files have owner-only permissions (`0600` or `0700`). The metadata and checkout must support same-filesystem atomic replacement.
 
-Automatic changes to `.gitignore`, `.undoanythingignore` and `.gitattributes`, transitions from an excluded file image, and results that would be ignored or oversized are blocked. The tool remembers digests of omitted paths, not their contents. Restore those manually. Recreated files are owner-only (`0600` or `0700`); Git does not record read permissions. HEAD movement is detected by boundary IDs and, when available, changes in the file-based HEAD reflog size. With no reflog, a trip away and back to the same ID between snapshots is invisible.
+Automatic changes to `.gitignore`, `.undoanythingignore`, and `.gitattributes` are blocked, as are transitions from omitted file images and results that would be ignored or oversized. Only digests of omitted paths are kept; restore those files manually. `HEAD` movement is detected via boundary IDs and, where available, changes in the file-based `HEAD` reflog size. Without a reflog, moving away and back between snapshots can go undetected.
 
-`recover --status` reports an interrupted journal or the immediately preceding rollback checkpoint. `recover --restore` validates all expected file images, restores the exact pre-operation tree and restores ownership state. Use it after a crash or to reverse the last applied transaction. It refuses unexplained external edits; preserve them separately and reconcile before retrying. Do not remove a journal by hand. A tool lock cannot prevent an unrelated editor writing between a hash check and a rename.
+`undoanything recover --status` reports an interrupted transaction or the immediately preceding rollback checkpoint. `undoanything recover --restore` validates expected file images and restores the pre-operation tree and ownership state. If it refuses because of external edits, preserve and reconcile those edits before retrying. Don’t delete the journal by hand. UndoAnything’s lock cannot stop an unrelated editor from writing between a hash check and a rename.
 
-Metadata is worktree-local at `$(git rev-parse --absolute-git-dir)/undoanything/metadata.db`. `gc --dry-run` previews expired private pins, bundles and caches; `gc` removes them after the retention interval (default 30 days). Active segments, the current boundary, required redo objects and the append-only operation log remain. Unpinning does **not** securely erase objects; Git decides when unreachable data is pruned. No Git history is rewritten.
+Worktree-local metadata lives at `$(git rev-parse --absolute-git-dir)/undoanything/metadata.db`. `undoanything gc --dry-run` previews expired private pins, bundles, and caches; `undoanything gc` removes them after the retention interval (30 days by default). Active segments, the current boundary, required redo objects, and the append-only operation log remain. Unpinning does not securely erase Git objects.
 
 ## Development
 
@@ -74,4 +100,4 @@ go vet ./...
 go test -run '^$' -fuzz=FuzzFootprint -fuzztime=10s ./internal/engine
 ```
 
-[Benchmark results and reproduction](eval/REPORT.md) · [Prior art and decision](docs/adr/0001-selective-rollback.md)
+[Benchmarks and reproduction](eval/REPORT.md) · [Prior art and design decision](docs/adr/0001-selective-rollback.md)
