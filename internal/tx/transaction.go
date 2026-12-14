@@ -43,7 +43,6 @@ func (w Writer) event(point string) {
 
 type Journal struct {
 	Operation domain.Operation  `json:"operation"`
-	Changes   []domain.Change   `json:"changes"`
 	Phase     string            `json:"phase"`
 	Restore   *domain.Operation `json:"restore,omitempty"`
 }
@@ -190,7 +189,7 @@ func (w Writer) Apply(operation domain.Operation, record func(domain.Operation) 
 		return err
 	}
 	w.event("pinned")
-	j := &Journal{Operation: operation, Changes: changes}
+	j := &Journal{Operation: operation}
 	if err = w.save(j, "prepared"); err != nil {
 		return err
 	}
@@ -198,7 +197,7 @@ func (w Writer) Apply(operation domain.Operation, record func(domain.Operation) 
 }
 
 // Restore checks the entire observed tree before writing: only the two known
-// images of each journaled path are admissible, even after a second crash.
+// images of each path changed by the operation are admissible, even after a second crash.
 func (w Writer) Restore(checkpoint domain.Operation, record func(domain.Operation) error) error {
 	journal, err := w.Pending()
 	if err != nil {
@@ -209,7 +208,7 @@ func (w Writer) Restore(checkpoint domain.Operation, record func(domain.Operatio
 		return err
 	}
 	if journal == nil {
-		journal, err = w.completedCheckpoint(checkpoint, current)
+		journal, err = completedCheckpoint(checkpoint, current)
 		if err != nil {
 			return err
 		}
@@ -242,18 +241,14 @@ func (w Writer) Restore(checkpoint domain.Operation, record func(domain.Operatio
 	return w.finish(journal, *journal.Restore, reverse, record)
 }
 
-func (w Writer) completedCheckpoint(operation domain.Operation, current string) (*Journal, error) {
+func completedCheckpoint(operation domain.Operation, current string) (*Journal, error) {
 	if !operation.Restorable() {
 		return nil, errors.New("no restorable checkpoint")
 	}
 	if current != operation.After {
 		return nil, ErrChanged
 	}
-	changes, err := w.Repo.Diff(operation.Before, operation.After)
-	if err != nil {
-		return nil, err
-	}
-	return &Journal{Operation: operation, Changes: changes}, nil
+	return &Journal{Operation: operation}, nil
 }
 
 func (w Writer) recoveryChanges(operation domain.Operation, current string) ([]domain.Change, error) {

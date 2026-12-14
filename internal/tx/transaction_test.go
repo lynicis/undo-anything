@@ -113,6 +113,31 @@ func TestCrashEveryStep(t *testing.T) {
 		})
 	}
 }
+func TestRestoreLegacyJournal(t *testing.T) {
+	r, op := fixture(t)
+	w := Writer{Repo: r, Limit: limit}
+	if err := w.Apply(op, func(domain.Operation) error { return errors.New("database unavailable") }); !errors.Is(err, ErrInterrupted) {
+		t.Fatalf("expected a pending journal, got %v", err)
+	}
+	path := filepath.Join(r.Data, "journal.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"changes"`) {
+		t.Fatal("new journal still stores the change list")
+	}
+	legacy := `{"changes":[{"path":"a"}],` + strings.TrimPrefix(string(data), "{")
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Restore(domain.Operation{}, record); err != nil {
+		t.Fatal(err)
+	}
+	if tree, _, err := r.Capture(limit); err != nil || tree != op.Before {
+		t.Fatalf("legacy journal did not restore the original tree: %s, %v", tree, err)
+	}
+}
 func TestExternalWriteAndResume(t *testing.T) {
 	r, op := fixture(t)
 	b := filepath.Join(r.Root, "b")
