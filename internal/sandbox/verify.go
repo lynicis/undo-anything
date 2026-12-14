@@ -34,6 +34,7 @@ func (d *diagnostic) Write(b []byte) (int, error) {
 func execute(dir string, argv []string, timeout time.Duration) domain.Result {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	// #nosec G204 -- Locally approved verification argv.
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	for _, e := range cmd.Environ() {

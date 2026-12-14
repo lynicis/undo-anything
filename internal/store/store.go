@@ -48,25 +48,23 @@ func Open(dir string, init bool) (*Store, error) {
 	if err := validateDatabaseFiles(path, init); err != nil {
 		return nil, err
 	}
+	// #nosec G304 -- dir is worktree-local Git metadata checked above; the fixed lock file cannot be a symlink.
 	lockFile, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lockFile.Close()
-		return nil, fmt.Errorf("repository locked: %w", err)
+		return nil, errors.Join(fmt.Errorf("repository locked: %w", err), lockFile.Close())
 	}
 	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=synchronous(FULL)"}
 	database, err := sql.Open("sqlite", u.String())
 	if err != nil {
-		lockFile.Close()
-		return nil, err
+		return nil, errors.Join(err, lockFile.Close())
 	}
 	store := &Store{db: database, lock: lockFile}
 	database.SetMaxOpenConns(1)
 	if err := store.checkSchema(init); err != nil {
-		store.Close()
-		return nil, err
+		return nil, errors.Join(err, store.Close())
 	}
 	return store, nil
 }
@@ -102,7 +100,7 @@ func (s *Store) checkSchema(init bool) error {
 	return nil
 }
 
-func (s *Store) Close() { s.db.Close(); s.lock.Close() }
+func (s *Store) Close() error { return errors.Join(s.db.Close(), s.lock.Close()) }
 
 func (s *Store) State() (domain.State, error) {
 	var b []byte

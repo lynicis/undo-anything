@@ -1,7 +1,7 @@
 package tx
 
 import (
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- Required to compare blob IDs in SHA-1 Git repositories.
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -45,7 +45,7 @@ func (w Writer) parent(p string, create bool) (int, string, error) {
 				next, err = unix.Openat(dirFD, name, flags, 0)
 			}
 		}
-		unix.Close(dirFD)
+		_ = unix.Close(dirFD) // No pending writes; directory creation is synced above.
 		if err != nil {
 			return -1, "", err
 		}
@@ -71,9 +71,11 @@ func check(fd int, name string, old domain.Entry) (os.FileMode, error) {
 	if !info.Mode().IsRegular() || gitx.Mode(info) != old.Mode {
 		return 0, fmt.Errorf("%w: %s", ErrChanged, name)
 	}
-	var digest hash.Hash = sha1.New()
+	var digest hash.Hash
 	if len(old.OID) == 64 {
 		digest = sha256.New()
+	} else {
+		digest = sha1.New() // #nosec G401 -- Match Git's blob ID format, not an authentication digest.
 	}
 	fmt.Fprintf(digest, "blob %d\x00", info.Size())
 	if _, err := io.Copy(digest, file); err != nil {

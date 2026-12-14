@@ -11,6 +11,7 @@ import (
 
 	"github.com/lynicis/undoanything/internal/domain"
 	"github.com/lynicis/undoanything/internal/gitx"
+	"golang.org/x/sys/unix"
 )
 
 var ErrInterrupted = errors.New("execution interrupted after journal preparation")
@@ -72,12 +73,11 @@ func (w Writer) Pending() (*Journal, error) {
 	return &journal, nil
 }
 func syncDir(dir string) error {
-	f, err := os.Open(dir)
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return f.Sync()
+	return errors.Join(unix.Fsync(fd), unix.Close(fd))
 }
 func (w Writer) save(journal *Journal, phase string) error {
 	journal.Phase = phase

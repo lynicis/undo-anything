@@ -316,7 +316,11 @@ func (a *app) execute(dir string, pos []string) error {
 	if err != nil {
 		return err
 	}
-	defer a.db.Close()
+	defer func() {
+		if err := a.db.Close(); err != nil {
+			a.out.Notices = append(a.out.Notices, fmt.Sprintf("closing repository metadata: %v", err))
+		}
+	}()
 	return a.executeRepo(cmd, name)
 }
 

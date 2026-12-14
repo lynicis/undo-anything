@@ -38,6 +38,7 @@ func Open(dir string) (*Repo, error) {
 }
 
 func (r *Repo) cmd(args ...string) *exec.Cmd {
+	// #nosec G204 -- Callers build Git argv explicitly; no shell interprets it.
 	command := exec.Command("git", append([]string{
 		"--no-replace-objects", "--literal-pathspecs",
 		"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",

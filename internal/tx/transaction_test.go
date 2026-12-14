@@ -15,6 +15,20 @@ import (
 
 const limit = 5 << 20
 
+func TestSyncDirRequiresDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := syncDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncDir(path); err == nil {
+		t.Fatal("directory sync accepted a regular file")
+	}
+}
+
 func fixture(t *testing.T) (*gitx.Repo, domain.Operation) {
 	t.Helper()
 	d := t.TempDir()

@@ -98,6 +98,7 @@ func (trial replayCase) test(tree string) (bool, error) {
 	err = trial.work("test", oid, func(worktree *gitx.Repo) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
+		// #nosec G204 -- Operator-supplied absolute path to a trusted check.
 		cmd := exec.CommandContext(ctx, trial.check)
 		cmd.Dir = worktree.Root
 		out, err := cmd.CombinedOutput()
@@ -200,7 +201,7 @@ func main() {
 
 func runCorpus(dir, check, corpus string) (summary, error) {
 	var totals summary
-	file, err := os.Open(corpus)
+	file, err := os.Open(corpus) // #nosec G304 -- The corpus is a local input file explicitly selected by the operator.
 	if err != nil {
 		return totals, err
 	}

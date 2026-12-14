@@ -28,12 +28,18 @@ func TestAtomicHistory(t *testing.T) {
 	if err := s.Record(&state, op); err == nil {
 		t.Fatal("overwrote history")
 	}
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s, err = Open(d, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	got, err := s.State()
 	if err != nil || got.Last != "tree1" || got.Revision != 1 {
 		t.Fatal(got, err)

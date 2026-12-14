@@ -214,7 +214,7 @@ func (r *Repo) hashBatch(root *os.Root, paths []string, infos []os.FileInfo) ([]
 	cmd := r.cmd("hash-object", "-w", "--no-filters", "--")
 	defer func() {
 		for _, f := range cmd.ExtraFiles {
-			f.Close()
+			_ = f.Close() // Read-only descriptor; Git has already reported any read failure.
 		}
 	}()
 	for fileIndex, path := range paths {
