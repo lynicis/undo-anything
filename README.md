@@ -1,45 +1,53 @@
 # UndoAnything (experimental)
 
-**We build feature by feature. Why can’t we undo/redo feature by feature?**
+**Undo one feature. Keep the work you did in between.**
 
-Git records commits. But a feature can span several commits, share files with another feature, or still be uncommitted when you decide to drop it. If the feature lives neatly in one commit, use `git revert`. If its edits are interleaved with work you want to keep, a commit isn’t the right unit of undo.
+Start on `search`, switch to `theme`, then finish `search`. If you decide to drop `search`, UndoAnything previews what it would remove. For independent edits, it can undo both `search` windows and keep `theme` without moving `HEAD` or staging changes. You can redo that undo later.
 
-UndoAnything lets you **name the work as you do it, then undo it by name**. Start on `search`, switch to `theme`, then come back to `search`. Later, preview what removing `search` would change. If the rollback can be applied, UndoAnything updates the working tree without moving `HEAD`, rewriting history, or staging changes. If the edits overlap or other work depends on `search`, review the plan instead of assuming the two features are independent.
-
-UndoAnything works alongside Git, not instead of it. It records work locally in one Git worktree and cannot infer which feature owned an edit before you started recording.
+If the feature lives in one isolated commit, use `git revert`. UndoAnything is for work that spans commits or is still uncommitted. It’s a local CLI that records named editing windows in your Git worktree, so you need to start recording before the edits you want to undo. Overlapping edits can block a rollback rather than being silently overwritten.
 
 ## Try it: drop search, keep the theme
 
-Build from this repository on Linux or macOS. You’ll need Git **2.38+** and Go **1.25+**. A source build needs the modules in `go.sum`; at runtime there’s no cgo, server, API key, or network requirement for UndoAnything itself.
+Build from source on Linux or macOS with Git **2.38+** and Go **1.27+**. The core CLI runs locally; no account, server, or AI is needed.
 
 ```sh
-CGO_ENABLED=0 go install github.com/lynicis/undo-anything
-cd /path/to/your/repo
+git clone https://github.com/lynicis/undo-anything.git
+cd undo-anything
+CGO_ENABLED=0 go install ./cmd/undoanything
 ```
 
-> **Exclude secrets before `init`.** Tracked regular files and non-ignored untracked regular files can enter the local Git object store, even during inspection that captures a snapshot. Use `.gitignore` for untracked files and Git-style patterns in `.undoanythingignore` at the repo root to exclude tracked or untracked paths. `.undoanything/config.toml` is not attributed. Files over 5 MiB are skipped and reported by default. Snapshots aren’t encrypted; don’t mirror `refs/undoanything/*` to a remote.
+With `undoanything` on your `PATH`, try the workflow in a disposable repo:
+
+> **For real projects, exclude secrets before `init`.** Tracked regular files and non-ignored untracked regular files can enter the local Git object store, even during inspection that captures a snapshot. Use `.gitignore` for untracked files and Git-style patterns in `.undoanythingignore` at the repo root to exclude tracked or untracked paths. `.undoanything/config.toml` is not attributed. Files over 5 MiB are skipped and reported by default. Snapshots aren’t encrypted; don’t mirror `refs/undoanything/*` to a remote.
 
 ```sh
+cd "$(mktemp -d)"
+git init -q
+printf 'theme=light\n' > settings.ini
+git add settings.ini
+git -c user.name=Demo -c user.email=demo@example.com commit -qm baseline
+
 undoanything init
 undoanything begin search
-# Implement part of search and save your files.
+printf 'search=on\n' > search.ini
 undoanything switch theme
-# Make and save independent theme edits.
+printf 'theme=dark\n' > settings.ini
 undoanything switch search
-# Finish search and save your files again.
+printf 'sort=relevance\n' >> search.ini
 undoanything end
 
-undoanything impact search
-undoanything undo search --dry-run --json
+undoanything undo search --dry-run
 ```
 
-The preview doesn’t change working-tree files. If the plan looks right, replace `PLAN_ID` with the ID from the preview:
+The preview leaves both files intact. If it looks right, replace `PLAN_ID` with the ID from the preview:
 
 ```sh
 undoanything apply PLAN_ID
+git status --short  # Only settings.ini is modified; search.ini is gone.
+cat settings.ini   # theme=dark
 ```
 
-With independent edits, both `search` segments are removed and `theme` stays. Changed inputs invalidate a saved plan; preview again rather than applying a stale one. Use `undoanything undo search` to plan and apply in one command, or `undoanything redo search` to reverse the undo.
+Run `undoanything redo search` to bring back both recorded search edits. If anything changes between preview and apply, preview again rather than applying a stale plan.
 
 ## Record by feature, commit with Git
 
