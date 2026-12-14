@@ -4,7 +4,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/gitx"
 )
@@ -208,7 +209,7 @@ func runCorpus(dir, check, corpus string) (summary, error) {
 	defer file.Close()
 	scan := bufio.NewScanner(file)
 	repos := map[string]bool{}
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.ConfigFastest.NewEncoder(os.Stdout)
 	for scan.Scan() {
 		fields := strings.Fields(scan.Text())
 		if len(fields) != 2 || len(fields[1]) != 40 ||

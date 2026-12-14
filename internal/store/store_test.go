@@ -1,10 +1,11 @@
 package store
 
 import (
-	"github.com/lynicis/undoanything/internal/domain"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/lynicis/undoanything/internal/domain"
 )
 
 func TestAtomicHistory(t *testing.T) {

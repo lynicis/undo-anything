@@ -1,11 +1,12 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 )
@@ -21,7 +22,7 @@ func hook(dir string, args []string, out io.Writer) int {
 	result.Kind = "hook"
 	result.Block(domain.Unsupported, "", "hook accepts only begin, end or switch")
 	if slices.Contains(args, "--json") {
-		_ = json.NewEncoder(out).Encode(result) // A broken output stream must not fail the hook.
+		_ = json.ConfigFastest.NewEncoder(out).Encode(result) // A broken output stream must not fail the hook.
 	} else {
 		fmt.Fprintln(out, result.Tier, result.Conflicts[0].Detail)
 	}

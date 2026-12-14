@@ -2,11 +2,12 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 	"github.com/lynicis/undoanything/internal/engine"
@@ -50,7 +51,7 @@ func (a *app) bundle(cascade bool, undo domain.Operation) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	if err = errors.Join(json.NewEncoder(file).Encode(bundle), file.Close()); err != nil {
+	if err = errors.Join(json.ConfigFastest.NewEncoder(file).Encode(bundle), file.Close()); err != nil {
 		return err
 	}
 	path := filepath.Join(a.r.Data, "bundle-"+output.ID+".json")

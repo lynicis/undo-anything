@@ -3,7 +3,8 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+
+	json "github.com/bytedance/sonic"
 )
 
 const (

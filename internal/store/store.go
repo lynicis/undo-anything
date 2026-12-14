@@ -2,13 +2,14 @@ package store
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"syscall"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 	_ "modernc.org/sqlite"

@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"database/sql"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	json "github.com/bytedance/sonic"
 )
 
 func TestInterruptedExecution(t *testing.T) {

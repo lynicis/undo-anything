@@ -1,6 +1,6 @@
 package store
 
-import "encoding/json"
+import json "github.com/bytedance/sonic"
 
 type Expired struct{ Kind, ID, Tree string }
 

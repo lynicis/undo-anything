@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 	"github.com/lynicis/undoanything/internal/gitx"
@@ -186,7 +187,7 @@ func (v *response) setError(err error) {
 }
 func (v response) write(out, stderr io.Writer, jsonOutput bool) int {
 	if jsonOutput {
-		if err := json.NewEncoder(out).Encode(v); err != nil {
+		if err := json.ConfigFastest.NewEncoder(out).Encode(v); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

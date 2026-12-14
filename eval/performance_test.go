@@ -1,13 +1,14 @@
 package eval
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 	"github.com/lynicis/undoanything/internal/engine"

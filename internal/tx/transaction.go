@@ -1,13 +1,14 @@
 package tx
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	json "github.com/bytedance/sonic"
 
 	"github.com/lynicis/undoanything/internal/domain"
 	"github.com/lynicis/undoanything/internal/gitx"
@@ -86,7 +87,7 @@ func (w Writer) save(journal *Journal, phase string) error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	if err = json.NewEncoder(file).Encode(journal); err == nil {
+	if err = json.ConfigFastest.NewEncoder(file).Encode(journal); err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {

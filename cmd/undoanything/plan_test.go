@@ -1,10 +1,11 @@
 package main
 
 import (
-	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
+
+	json "github.com/bytedance/sonic"
 )
 
 func (c checkout) feature(name, p, s string) {

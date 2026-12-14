@@ -13,7 +13,7 @@ UndoAnything works alongside Git, not instead of it. It records work locally in 
 Build from this repository on Linux or macOS. You’ll need Git **2.38+** and Go **1.25+**. A source build needs the modules in `go.sum`; at runtime there’s no cgo, server, API key, or network requirement for UndoAnything itself.
 
 ```sh
-CGO_ENABLED=0 go install ./cmd/undoanything
+CGO_ENABLED=0 go install github.com/lynicis/undo-anything
 cd /path/to/your/repo
 ```
 
