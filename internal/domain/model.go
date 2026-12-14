@@ -44,6 +44,7 @@ type Feature struct {
 }
 
 func (f Feature) Removed() bool { return f.State == Undone || f.State == Stale }
+func (f Feature) HasUndo() bool { return f.Removed() && f.UndoID != "" }
 
 type Edge struct {
 	From     string `json:"from"`
@@ -88,16 +89,22 @@ func (s State) Of(name string) []Segment {
 }
 
 type Operation struct {
-	ID       string    `json:"id"`
-	Kind     string    `json:"kind"`
-	Feature  string    `json:"feature,omitempty"`
-	Before   string    `json:"before"`
-	After    string    `json:"after"`
-	Tier     string    `json:"tier"`
-	Forced   bool      `json:"forced,omitempty"`
-	Previous []Feature `json:"previous,omitempty"`
-	PlanID   string    `json:"plan_id,omitempty"`
-	Parent   string    `json:"parent,omitempty"`
+	ID           string    `json:"id"`
+	Kind         string    `json:"kind"`
+	Feature      string    `json:"feature,omitempty"`
+	Before       string    `json:"before"`
+	After        string    `json:"after"`
+	Tier         string    `json:"tier"`
+	Forced       bool      `json:"forced,omitempty"`
+	Irreversible bool      `json:"irreversible,omitempty"`
+	Resolution   string    `json:"resolution,omitempty"`
+	Previous     []Feature `json:"previous,omitempty"`
+	PlanID       string    `json:"plan_id,omitempty"`
+	Parent       string    `json:"parent,omitempty"`
+}
+
+func (op Operation) Restorable() bool {
+	return !op.Irreversible && (op.Kind == "undo" || op.Kind == "redo")
 }
 
 type Conflict struct {
@@ -132,6 +139,7 @@ type Plan struct {
 	Cycles     [][]string `json:"cycles,omitempty"`
 	Checks     []Check    `json:"verification,omitempty"`
 	Checkpoint string     `json:"checkpoint,omitempty"`
+	Resolution string     `json:"resolution,omitempty"`
 	Forced     bool       `json:"forced,omitempty"`
 }
 

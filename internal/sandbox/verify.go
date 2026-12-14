@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -31,12 +33,41 @@ func (d *diagnostic) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+func command(ctx context.Context, dir string, argv []string) *exec.Cmd {
+	// #nosec G204 -- Locally approved literal argv; no shell interpolation.
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+// Assist runs only a user-selected headless command, never a command from the repository.
+func Assist(dir string, argv []string, prompt []byte, timeout int) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
+	cmd := command(ctx, dir, argv)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_TERMINAL_PROMPT=0",
+		"GIT_CEILING_DIRECTORIES=" + filepath.Dir(dir),
+	}
+	cmd.Stdin = bytes.NewReader(prompt)
+	var explanation diagnostic
+	cmd.Stdout = &explanation
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", errors.New("AI harness timed out")
+		}
+		return "", fmt.Errorf("AI harness: %w", err)
+	}
+	return strings.TrimSpace(explanation.b.String()), nil
+}
+
 func execute(dir string, argv []string, timeout time.Duration) domain.Result {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	// #nosec G204 -- Locally approved verification argv.
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = dir
+	cmd := command(ctx, dir, argv)
 	for _, e := range cmd.Environ() {
 		if !strings.HasPrefix(e, "GIT_") {
 			cmd.Env = append(cmd.Env, e)
@@ -45,9 +76,6 @@ func execute(dir string, argv []string, timeout time.Duration) domain.Result {
 	cmd.Env = append(cmd.Env,
 		"GOPROXY=off", "GONOPROXY=none", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOTELEMETRY=off", "GIT_TERMINAL_PROMPT=0",
 	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = time.Second
 	var log diagnostic
 	cmd.Stdout = &log
 	cmd.Stderr = &log

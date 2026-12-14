@@ -14,6 +14,8 @@ type Objects interface {
 	Diff(pre, post string) ([]domain.Change, error)
 	Merge(base, ours, theirs string) (string, error)
 	Blob(oid string) ([]byte, error)
+	Store(data []byte) (string, error)
+	Tree(base string, entries map[string]domain.Entry) (string, error)
 }
 
 func lines(b []byte) [][]byte {
@@ -218,13 +220,17 @@ type Options struct {
 	Staged, Skipped                            []string
 }
 
+func blocksUndo(edge domain.Edge, opt Options) bool {
+	if edge.Evidence == domain.RuntimeRisk || edge.Evidence == domain.Demonstrated ||
+		edge.Evidence == domain.Structural && opt.ConfirmStructural && edge.From != domain.Unowned {
+		return false
+	}
+	return !opt.Cascade || edge.From == domain.Unowned
+}
+
 func checkUndoDependencies(plan *domain.Plan, opt Options) {
 	for _, edge := range plan.Edges {
-		if edge.Evidence == domain.RuntimeRisk || edge.Evidence == domain.Demonstrated ||
-			edge.Evidence == domain.Structural && opt.ConfirmStructural && edge.From != domain.Unowned {
-			continue
-		}
-		if !opt.Cascade || edge.From == domain.Unowned {
+		if blocksUndo(edge, opt) {
 			plan.Block(domain.DependencyBlock, edge.Path, edge.From+" -> "+edge.To+" ("+edge.Evidence+")")
 		}
 	}
@@ -235,7 +241,8 @@ func checkUndoSegment(plan *domain.Plan, seg domain.Segment, opt Options) {
 		plan.Block(domain.Unsupported, "", seg.Feature+": HEAD changed; requires --confirm-tainted")
 	}
 	for _, change := range seg.Changes {
-		if change.Excluded || path.Base(change.Path) == ".gitignore" || change.Path == ".undoanythingignore" {
+		base := path.Base(change.Path)
+		if change.Excluded || base == ".gitignore" || base == ".gitattributes" || change.Path == ".undoanythingignore" {
 			plan.Block(domain.Unsupported, change.Path, "excluded image or snapshot policy change; restore manually")
 		}
 		if slices.Contains(opt.Staged, change.Path) {
@@ -290,7 +297,7 @@ func Undo(objects Objects, state domain.State, current, target string, opt Optio
 	}
 	inv, err := Inverse(objects, current, segments)
 	inv.Target = target
-	inv.Kind = "undo"
+	inv.Kind = plan.Kind
 	inv.Edges = plan.Edges
 	inv.Cascade = plan.Cascade
 	inv.Cycles = plan.Cycles

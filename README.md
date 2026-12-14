@@ -53,13 +53,41 @@ With independent edits, both `search` segments are removed and `theme` stays. Ch
 
 Undo processes the selected segments newest first. Record a known dependency with `depend client --on api`. If you want to remove the dependents too, review the proposed `--cascade` and any cycles first. A cascade can’t include intersecting `unowned` changes: resolve or reattribute them explicitly.
 
-Redo reverses the **undo that actually ran**, including its cascade. Disjoint later edits can merge; intersecting edits make redo stale (`UNDONE_STALE` in `show` and `list`) and block it.
+Redo reverses the **undo that actually ran**, including its cascade. Disjoint later edits can merge; intersecting edits make redo stale (`UNDONE_STALE` in `show` and `list`). By default, neither command overwrites conflicting edits.
+
+- `redo NAME --destructive` prefers the recorded result in supported conflicts. Unrelated edits, including independent lines in the same file, stay in place. A conflicting file creation, deletion, or binary replacement can affect the **entire file**. Ambiguous boundaries and safety blocks are refused.
+- `undo NAME --destructive` means **no redo** for the undo or its cascade. It does not authorize overwriting conflicts. The journal still protects interrupted writes, but a completed operation has no redo link or recovery checkpoint. This is not secure deletion: the audit log and existing Git snapshots remain.
+
+Both flags work with `--dry-run`; `apply PLAN_ID` retains the previewed choice. Outside an interactive terminal, an explicit `redo --destructive` or applying its saved plan authorizes the overwrite without another prompt.
 
 `apply PLAN_ID` recomputes the plan and reruns candidate verification. Changes to the snapshot, `HEAD`, staged-path set, configuration, trust, or metadata invalidate a saved plan. On conflict or regression, `--export-conflict-bundle` can save diagnostic JSON under Git metadata. Review it before sharing: changed lines and diagnostic output may contain secrets.
 
 - `CLEAN_UNVERIFIED` means there’s no verification guarantee. `CLEAN_VERIFIED` means configured checks passed, not that the features are semantically independent.
-- `BLOCKED` can’t be forced. `FAILED_VERIFY` leaves files alone unless you explicitly pass `--force`; history records the failure and override. `impact` identifies the plan that produced each demonstrated regression.
+- `BLOCKED` can’t be forced. `FAILED_VERIFY` leaves files alone unless you explicitly pass `--force`; history records the failure and override. AI proposals cannot override failed verification. `impact` identifies the plan that produced each demonstrated regression.
 - Exit `0` means completed, `1` means an output error, and `2` means blocked or failed verification. **Exit `3` / `execution: "INTERRUPTED"` means files may already have changed.** Stop and run `undoanything recover --status`. After an interruption, `tier` describes the plan, not whether it completed.
+
+## Resolve a conflict
+
+In a terminal, `undo NAME` and `redo NAME` list conflicting files and offer these choices for resolvable overlaps:
+
+1. **Manual** — inspect `undoanything diff NAME`, reconcile the listed files, and retry with `--dry-run`.
+2. **AI-assisted** — confirm the detected coding harness and files to share, then review the actual diff. Nothing is applied without a second approval.
+3. **Destructive** — review the proposed diff and explicitly confirm overwriting conflicting edits. This choice alone does **not** disable redo for an undo.
+4. **Cancel** (default, including EOF) — leave the working files alone.
+
+Manual resolution, cancellation and declined proposals leave the command blocked (exit `2`). Staged targets, missing prerequisites and unsupported paths are not interactive overrides. `--json`, `--dry-run`, `apply`, and redirected input or output never open the menu or launch AI.
+
+Choosing **AI-assisted** looks for Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`), Oh My Pi (`omp`), OpenCode (`opencode`), and Pi (`pi`) on `PATH`. UndoAnything prefers the active session if it can identify one, otherwise it offers the only installed harness or asks you to choose. Detection never runs a command or checks API keys. Check the executable path before approving; if a run fails, UndoAnything won’t send the conflict to another provider.
+
+To override detection or use a different harness, set this **optional user environment variable**, not repository configuration. Replace the example with your own headless command or wrapper:
+
+```sh
+export UNDOANYTHING_AI_COMMAND='[\"/absolute/path/to/my-assistant\",\"--headless\"]'
+```
+
+The command receives the prompt, feature context, conflict slices and authorized line ranges as standard input. It must edit the temporary files in place and can write an explanation to standard output. UndoAnything provides an isolated checkout of **only the conflicting text files**, with clean edits already applied, no shared Git metadata and no original index. It rejects extra files, deletions, mode changes, and edits outside the authorized lines. It computes the review diff itself and runs the normal verification and journaled write path only after approval. Use manual resolution if a conflict cannot be isolated.
+
+**Only approve a harness and files you trust.** Full conflicting files and snippets may contain secrets and the harness may send them to a remote service. It gets `HOME` and `PATH`, not arbitrary environment credentials. A temporary checkout is not OS or network isolation; the command still runs as you. Like other previews, even rejected proposals can leave unreferenced objects in the local Git object store.
 
 ## Verify with your own checks
 
@@ -88,7 +116,7 @@ Save files, pause other writers, and finish merges, rebases, or cherry-picks bef
 
 Automatic changes to `.gitignore`, `.undoanythingignore`, and `.gitattributes` are blocked, as are transitions from omitted file images and results that would be ignored or oversized. Only digests of omitted paths are kept; restore those files manually. `HEAD` movement is detected via boundary IDs and, where available, changes in the file-based `HEAD` reflog size. Without a reflog, moving away and back between snapshots can go undetected.
 
-`undoanything recover --status` reports an interrupted transaction or the immediately preceding rollback checkpoint. `undoanything recover --restore` validates expected file images and restores the pre-operation tree and ownership state. If it refuses because of external edits, preserve and reconcile those edits before retrying. Don’t delete the journal by hand. UndoAnything’s lock cannot stop an unrelated editor from writing between a hash check and a rename.
+`undoanything recover --status` reports an interrupted transaction or the immediately preceding rollback checkpoint, if retained. `undoanything recover --restore` validates expected file images and restores the pre-operation tree and ownership state. If it refuses because of external edits, preserve and reconcile those edits before retrying. Don’t delete the journal by hand. UndoAnything’s lock cannot stop an unrelated editor from writing between a hash check and a rename.
 
 Worktree-local metadata lives at `$(git rev-parse --absolute-git-dir)/undoanything/metadata.db`. `undoanything gc --dry-run` previews expired private pins, bundles, and caches; `undoanything gc` removes them after the retention interval (30 days by default). Active segments, the current boundary, required redo objects, and the append-only operation log remain. Unpinning does not securely erase Git objects.
 

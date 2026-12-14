@@ -49,7 +49,14 @@ func (c checkout) run(want string, args ...string) map[string]any {
 	var out bytes.Buffer
 	code := app{}.run(c.dir, append(args, "--json"), strings.NewReader(""), &out, &out)
 	var v map[string]any
-	if json.Unmarshal(out.Bytes(), &v) != nil || v["tier"] != want || (code == 0) != (want != "BLOCKED" && want != "FAILED_VERIFY" || v["forced"] == true) {
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil {
+		c.t.Fatalf("%v: invalid response: %s", args, out.Bytes())
+	}
+	wantCode := 0
+	if want == "BLOCKED" || want == "FAILED_VERIFY" && v["forced"] != true {
+		wantCode = 2
+	}
+	if v["tier"] != want || code != wantCode {
 		c.t.Fatalf("%v: code %d, want %s, got %s", args, code, want, out.Bytes())
 	}
 	return v

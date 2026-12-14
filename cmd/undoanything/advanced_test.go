@@ -47,6 +47,7 @@ func TestRedoNeedsPrerequisites(t *testing.T) {
 	c.ok("undo", "client")
 	c.ok("undo", "api")
 	v := c.blocked("DEPENDENCY_BLOCK", "redo", "client", "--force")
+	c.blocked("DEPENDENCY_BLOCK", "redo", "client", "--destructive")
 	if _, err := os.Stat(filepath.Join(c.dir, "client")); !os.IsNotExist(err) {
 		t.Fatal("introduced a missing prerequisite", v)
 	}

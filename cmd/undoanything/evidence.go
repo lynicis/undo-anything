@@ -86,7 +86,7 @@ func (a *app) collectReferences(state *domain.State, paths map[string]bool) ([]s
 func (a *app) refreshStale() error {
 	checked := map[string]bool{}
 	for name, feature := range a.state.Features {
-		if !feature.Removed() {
+		if !feature.HasUndo() {
 			continue
 		}
 		stale, ok := checked[feature.UndoID]

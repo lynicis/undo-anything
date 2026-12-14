@@ -178,8 +178,13 @@ func (w Writer) Apply(operation domain.Operation, record func(domain.Operation) 
 	if err = w.verify(operation.Before); err != nil {
 		return err
 	}
-	if err = w.Pin("recovery", operation.ID, operation.Before); err != nil {
+	if err = w.Pin("snap", operation.Before, operation.Before); err != nil {
 		return err
+	}
+	if operation.Restorable() {
+		if err = w.Pin("recovery", operation.ID, operation.Before); err != nil {
+			return err
+		}
 	}
 	if err = w.Pin("snap", operation.After, operation.After); err != nil {
 		return err
@@ -238,7 +243,7 @@ func (w Writer) Restore(checkpoint domain.Operation, record func(domain.Operatio
 }
 
 func (w Writer) completedCheckpoint(operation domain.Operation, current string) (*Journal, error) {
-	if operation.Kind != "undo" && operation.Kind != "redo" {
+	if !operation.Restorable() {
 		return nil, errors.New("no restorable checkpoint")
 	}
 	if current != operation.After {
@@ -252,7 +257,12 @@ func (w Writer) completedCheckpoint(operation domain.Operation, current string) 
 }
 
 func (w Writer) recoveryChanges(operation domain.Operation, current string) ([]domain.Change, error) {
-	pin, err := w.Repo.Text("rev-parse", "--verify", "refs/undoanything/recovery/"+operation.ID)
+	ref := w.Repo.Ref("recovery", operation.ID)
+	if operation.Irreversible {
+		// Only a pending journal can use the segment snapshot for crash recovery.
+		ref = w.Repo.Ref("snap", operation.Before)
+	}
+	pin, err := w.Repo.Text("rev-parse", "--verify", ref)
 	if err != nil || pin != operation.Before {
 		return nil, errors.New("missing or invalid recovery checkpoint")
 	}

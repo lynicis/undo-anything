@@ -16,6 +16,7 @@ import (
 	"github.com/lynicis/undoanything/internal/sandbox"
 	"github.com/lynicis/undoanything/internal/store"
 	"github.com/lynicis/undoanything/internal/tx"
+	"golang.org/x/sys/unix"
 )
 
 const usage = `undoanything — selective rollback for Git worktrees
@@ -24,6 +25,8 @@ const usage = `undoanything — selective rollback for Git worktrees
   impact NAME | undo NAME | redo NAME | apply PLAN_ID
     [--dry-run] [--cascade] [--confirm-tainted] [--confirm-structural]
     [--export-conflict-bundle] [--force]
+  undo NAME --destructive    No redo or completed recovery checkpoint
+  redo NAME --destructive    Overwrite supported conflicting edits
   trust [--revoke] | recover [--status | --restore] | gc [--dry-run]
   hook begin NAME | hook switch NAME | hook end
   reattribute --to NAME [--from SEQ|NAME] [--path FILE] [--hunk N | --all | -p]
@@ -53,11 +56,11 @@ const (
 )
 
 type options struct {
-	force, export, restore, status, revoke          bool
-	json, all, pick                                 bool
-	label, from, to, path, on                       string
-	hunk                                            int
-	dry, cascade, confirmTainted, confirmStructural bool
+	force, export, restore, status, revoke, destructive bool
+	json, all, pick                                     bool
+	label, from, to, path, on                           string
+	hunk                                                int
+	dry, cascade, confirmTainted, confirmStructural     bool
 }
 
 func parse(args []string) (options, []string, error) {
@@ -70,6 +73,7 @@ func parse(args []string) (options, []string, error) {
 	flags.BoolVar(&opts.pick, "p", false, "")
 	flags.BoolVar(&opts.dry, "dry-run", false, "")
 	flags.BoolVar(&opts.force, "force", false, "")
+	flags.BoolVar(&opts.destructive, "destructive", false, "")
 	flags.BoolVar(&opts.export, "export-conflict-bundle", false, "")
 	flags.BoolVar(&opts.restore, "restore", false, "")
 	flags.BoolVar(&opts.status, "status", false, "")
@@ -98,8 +102,9 @@ func parse(args []string) (options, []string, error) {
 		allowed := map[string]string{
 			cmdBegin: "label", cmdSwitch: "label", cmdDepend: "on", cmdReattribute: "to from path all p hunk",
 			cmdTrust: "revoke", cmdRecover: "status restore", "gc": "dry-run",
-			cmdUndo: "dry-run force cascade confirm-tainted confirm-structural export-conflict-bundle",
-			cmdRedo: "dry-run force export-conflict-bundle", cmdApply: "dry-run force export-conflict-bundle",
+			cmdUndo:  "dry-run force destructive cascade confirm-tainted confirm-structural export-conflict-bundle",
+			cmdRedo:  "dry-run force destructive export-conflict-bundle",
+			cmdApply: "dry-run force export-conflict-bundle",
 		}
 		var err error
 		flags.Visit(func(f *flag.Flag) {
@@ -130,21 +135,30 @@ type response struct {
 	Bundle    string             `json:"bundle,omitempty"`
 }
 type app struct {
-	r          *gitx.Repo
-	db         *store.Store
-	state      domain.State
-	o          options
-	out        *response
-	in         io.Reader
-	prompt     io.Writer
-	cfg        sandbox.Config
-	trusted    bool
-	writer     tx.Writer
-	tree, head string
-	headLog    int64
+	r           *gitx.Repo
+	db          *store.Store
+	state       domain.State
+	o           options
+	out         *response
+	in          io.Reader
+	prompt      io.Writer
+	interactive bool
+	cfg         sandbox.Config
+	trusted     bool
+	writer      tx.Writer
+	tree, head  string
+	headLog     int64
 }
 
-func main() { os.Exit(app{}.run(".", os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
+func terminal(f *os.File) bool {
+	_, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	return err == nil
+}
+
+func main() {
+	cli := app{interactive: terminal(os.Stdin) && terminal(os.Stdout) && terminal(os.Stderr)}
+	os.Exit(cli.run(".", os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
 func (a app) run(dir string, args []string, input io.Reader, out, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "hook" {
 		return hook(dir, args[1:], out)
@@ -157,6 +171,7 @@ func (a app) run(dir string, args []string, input io.Reader, out, stderr io.Writ
 		args[0] = cmdVersion
 	}
 	opts, pos, err := parse(args)
+	opts.json = opts.json || slices.Contains(args, "--json")
 	result := response{Plan: domain.Plan{Tier: domain.Unverified}}
 	a.o, a.out, a.in, a.prompt = opts, &result, input, stderr
 	if err == nil {
@@ -165,7 +180,7 @@ func (a app) run(dir string, args []string, input io.Reader, out, stderr io.Writ
 	if err != nil {
 		result.setError(err)
 	}
-	return result.write(out, stderr, opts.json || slices.Contains(args, "--json"))
+	return result.write(out, stderr, opts.json)
 }
 func (v *response) setError(err error) {
 	code := domain.Unsupported
@@ -240,7 +255,11 @@ func (v response) print(out io.Writer) {
 		fmt.Fprint(out, v.Diff)
 	}
 	for _, op := range v.History {
-		line("%s %s %s %s %s -> %s forced=%t", op.ID, op.Kind, op.Feature, op.Tier, op.Before, op.After, op.Forced)
+		before := op.Before
+		if op.Irreversible {
+			before = "(irreversible)"
+		}
+		line("%s %s %s %s %s -> %s forced=%t", op.ID, op.Kind, op.Feature, op.Tier, before, op.After, op.Forced)
 	}
 	for _, e := range v.Edges {
 		line("%s: %s -> %s %q %q", e.Evidence, e.From, e.To, e.Path, e.Detail)
@@ -362,7 +381,7 @@ func (a *app) executeAfterJournal(cmd, name string, journal *tx.Journal) error {
 	case cmdList, cmdShow:
 		needsSnapshot := false
 		for _, f := range a.state.Features {
-			if f.Removed() && (cmd == cmdList || f.Name == name) {
+			if f.HasUndo() && (cmd == cmdList || f.Name == name) {
 				needsSnapshot = true
 				break
 			}

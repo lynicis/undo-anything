@@ -61,12 +61,17 @@ func crashUndo(t *testing.T, point string) checkout {
 func TestCLICrash(t *testing.T) {
 	if point := os.Getenv("UA_TEST_CLI_CRASH"); point != "" {
 		var cli app
+		args := []string{"undo", "A", "--json"}
+		if point == "destructive" {
+			args = append(args, "--destructive")
+			point = "metadata"
+		}
 		cli.writer.Observe = func(event string) {
 			if event == point {
 				os.Exit(67)
 			}
 		}
-		os.Exit(cli.run(".", []string{"undo", "A", "--json"}, os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(cli.run(".", args, os.Stdin, os.Stdout, os.Stderr))
 	}
 	for _, point := range []string{"pinned", "committed", "metadata", "cleared"} {
 		t.Run(point, func(t *testing.T) {
@@ -112,6 +117,17 @@ func TestCLICrash(t *testing.T) {
 				t.Fatal("round trip after recovery")
 			}
 		})
+	}
+}
+
+func TestInterruptedDestructiveUndo(t *testing.T) {
+	c := crashUndo(t, "destructive")
+	if c.ok("recover", "--status")["pending"] != true || c.read("x") != "old" {
+		t.Fatal("lost in-flight undo")
+	}
+	c.ok("recover", "--restore")
+	if c.read("x") != "new" || c.ok("show", "A")["feature"].(map[string]any)["state"] != "CLOSED" {
+		t.Fatal("lost file or feature state during interrupted destructive undo")
 	}
 }
 

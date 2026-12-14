@@ -16,6 +16,7 @@ type request struct {
 	Kind, Name                                 string
 	Cascade, ConfirmTainted, ConfirmStructural bool
 	Fingerprint                                string
+	Destructive                                bool `json:",omitempty"`
 }
 
 func (a *app) rollback(cmd, name string) error {
@@ -26,7 +27,10 @@ func (a *app) rollback(cmd, name string) error {
 	fingerprint := domain.Digest([]any{
 		"v1", a.head, a.headLog, a.tree, a.state.Revision, staged, a.out.Skipped, a.cfg, a.trusted,
 	})
-	req := request{cmd, name, a.o.cascade, a.o.confirmTainted, a.o.confirmStructural, fingerprint}
+	req := request{
+		Kind: cmd, Name: name, Cascade: a.o.cascade, ConfirmTainted: a.o.confirmTainted,
+		ConfirmStructural: a.o.confirmStructural, Fingerprint: fingerprint, Destructive: a.o.destructive,
+	}
 	var savedID string
 	if cmd == cmdApply {
 		savedID = name
@@ -65,6 +69,9 @@ func (a *app) planRollback(req request, savedID string, staged []string) error {
 	plan, original, err := a.rollbackCandidate(req, planning, staged, warnings)
 	if err != nil {
 		return err
+	}
+	if req.Kind == cmdUndo && req.Destructive {
+		plan.Notices = append(plan.Notices, "Destructive undo: no redo or recovery checkpoint after completion.")
 	}
 	plan.ID = domain.Digest([]any{req, plan})[:24]
 	a.out.Plan = plan
@@ -117,24 +124,41 @@ func (a *app) rollbackCandidate(
 	if err != nil {
 		return plan, original, err
 	}
-	if plan.Tier != domain.Blocked {
-		changes, err := a.r.Diff(plan.Before, plan.After)
-		if err != nil {
-			return plan, original, err
-		}
-		if err = a.writer.Check(changes); errors.Is(err, tx.ErrChanged) {
-			plan.Block(domain.PathCollision, "", err.Error())
-		} else if err != nil {
-			return plan, original, err
+	if engine.Resolvable(plan, opt) {
+		a.interactive = a.interactive && !a.o.json && !a.o.dry && a.out.Kind != cmdApply
+		a.out.Plan = plan
+		plan, err = a.resolveConflict(req, planning, original, opt, plan)
+	} else if plan.Tier != domain.Blocked {
+		err = a.checkCandidate(&plan)
+	}
+	return plan, original, err
+}
+
+func (a *app) checkCandidate(plan *domain.Plan) error {
+	changes, err := a.r.Diff(plan.Before, plan.After)
+	if err != nil {
+		return err
+	}
+	if plan.Resolution != "" {
+		plan.Paths = nil
+		for _, change := range changes {
+			plan.Paths = append(plan.Paths, change.Path)
 		}
 	}
-	return plan, original, nil
+	if err = a.writer.Check(changes); errors.Is(err, tx.ErrChanged) {
+		plan.Block(domain.PathCollision, "", err.Error())
+		return nil
+	}
+	return err
 }
 
 func (a *app) redoOriginal(name string) (domain.Operation, error) {
 	feature := a.state.Features[name]
 	if !feature.Removed() {
 		return domain.Operation{}, errors.New("feature is not undone")
+	}
+	if !feature.HasUndo() {
+		return domain.Operation{}, errors.New("destructive undo saved no redo record")
 	}
 	original, err := a.db.Operation(feature.UndoID)
 	if err != nil {
@@ -156,7 +180,7 @@ func (a *app) finishRollback(req request, plan domain.Plan, original domain.Oper
 				return err
 			}
 		}
-		if output.Tier == domain.Blocked || !a.o.force || a.o.dry {
+		if output.Tier == domain.Blocked || !a.o.force || a.o.dry || plan.Resolution == resolutionAI {
 			return nil
 		}
 		output.Forced = true
@@ -193,13 +217,12 @@ func (a *app) commitRollback(req request, plan domain.Plan, original domain.Oper
 	operation := a.operation(req.Kind, req.Name, plan.Before, plan.After)
 	operation.Forced = a.out.Forced
 	operation.PlanID = plan.ID
+	operation.Irreversible = req.Kind == cmdUndo && req.Destructive
+	operation.Resolution = plan.Resolution
 	a.updateRollbackFeatures(&operation, req, plan, original)
 	a.state.Head = a.head
 	a.state.HeadLog = a.headLog
 	a.state.Last = plan.After
-	if err := a.pin(plan.Before); err != nil {
-		return err
-	}
 	return a.applyRollback(operation)
 }
 
@@ -222,13 +245,19 @@ func (a *app) updateRollbackFeatures(
 		feature := a.state.Features[name]
 		operation.Previous = append(operation.Previous, feature)
 		feature.State = domain.Undone
-		feature.UndoID = operation.ID
+		if !operation.Irreversible {
+			feature.UndoID = operation.ID
+		}
 		a.state.Features[name] = feature
 	}
 }
 
 func (a *app) applyRollback(operation domain.Operation) error {
 	if err := a.writer.Apply(operation, func(op domain.Operation) error {
+		if op.Irreversible {
+			// Keep the pre-image and ownership only in the in-flight journal.
+			op.Before, op.Previous = "", nil
+		}
 		return a.db.Record(&a.state, op)
 	}); err != nil {
 		if journal, readErr := a.writer.Pending(); journal != nil || readErr != nil {
@@ -242,7 +271,9 @@ func (a *app) applyRollback(operation domain.Operation) error {
 		}
 		return err
 	}
-	a.out.Checkpoint = operation.ID
+	if operation.Restorable() {
+		a.out.Checkpoint = operation.ID
+	}
 	return nil
 }
 
@@ -320,7 +351,7 @@ func (a *app) recover(journal *tx.Journal) error {
 	}
 	if journal != nil {
 		operation = journal.Operation
-	} else if last.Kind == cmdUndo || last.Kind == cmdRedo {
+	} else if last.Restorable() {
 		operation = last
 	}
 	a.out.Checkpoint = operation.ID

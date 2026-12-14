@@ -16,7 +16,7 @@ func (a *app) retainedSnapshots() (map[string]bool, error) {
 		keep[seg.Post] = true
 	}
 	for _, f := range a.state.Features {
-		if f.Removed() {
+		if f.HasUndo() {
 			op, err := a.db.Operation(f.UndoID)
 			if err != nil {
 				return nil, err

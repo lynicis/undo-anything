@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,18 +39,81 @@ func (r *Repo) Detached(tree string, callback func(string) error) (err error) {
 	if _, err = w.Text("read-tree", tree); err != nil {
 		return err
 	}
-	if err = r.materialize(dir, tree); err != nil {
+	entries, err := r.Entries(tree)
+	if err != nil {
+		return err
+	}
+	if err = r.materializeEntries(dir, entries); err != nil {
 		return err
 	}
 	return callback(dir)
 }
 
-// Avoid checkout's smudge drivers, EOL conversion and post-checkout hooks.
-func (r *Repo) materialize(dir, tree string) error {
-	entries, err := r.Entries(tree)
+// Proposal checks out only authorized files, without a shared Git directory, refs or index.
+func (r *Repo) Proposal(
+	tree string, paths []string, limit int64, run func(string) error,
+) (string, error) {
+	all, err := r.Entries(tree)
 	if err != nil {
-		return err
+		return "", err
 	}
+	entries := make(map[string]domain.Entry, len(paths))
+	for _, p := range paths {
+		if all[p].OID == "" {
+			return "", fmt.Errorf("missing proposal input %q", p)
+		}
+		entries[p] = all[p]
+	}
+	dir, err := os.MkdirTemp("", "undoanything-proposal-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	if err := r.materializeEntries(dir, entries); err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if err := run(dir); err != nil {
+		return "", err
+	}
+	return r.captureProposal(root, tree, paths, entries, limit)
+}
+
+func (r *Repo) captureProposal(
+	root *os.Root, tree string, paths []string, entries map[string]domain.Entry, limit int64,
+) (string, error) {
+	err := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && (entries[path].OID == "" || !d.Type().IsRegular()) {
+			return fmt.Errorf("unexpected proposal path %q", path)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	subset, skipped, err := r.capturePaths(root, paths, nil, limit)
+	if err != nil {
+		return "", err
+	}
+	updated, err := r.Entries(subset)
+	if err != nil {
+		return "", err
+	}
+	if len(skipped) != 0 || len(updated) != len(entries) {
+		return "", errors.New("missing or oversized proposal file")
+	}
+	return r.Tree(tree, updated)
+}
+
+// Avoid checkout's smudge drivers, EOL conversion and post-checkout hooks.
+func (r *Repo) materializeEntries(dir string, entries map[string]domain.Entry) error {
 	var paths []string
 	for p := range entries {
 		paths = append(paths, p)
